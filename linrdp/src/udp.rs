@@ -54,6 +54,17 @@ pub(crate) fn spawn(
     identity: &TlsIdentityCtx,
     events: mpsc::UnboundedSender<ironrdp_server::ServerEvent>,
 ) -> anyhow::Result<MultiTransportRequest> {
+    // The dispatch channel and the shared RDP-UDP socket must not survive an
+    // exec: workers spawn loginctl, the keeper's intermediate parent and
+    // session helpers, and every inherited copy kept the port and the
+    // channel alive in foreign processes — including processes running as
+    // the user, which could then send datagrams from our port.
+    for fd in [channel_fd, socket_fd] {
+        // SAFETY: descriptors this process owns and wraps immediately below.
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
     // SAFETY: the supervisor placed this descriptor for this process alone,
     // and nothing else here takes ownership of it.
     let channel = unsafe { OwnedFd::from_raw_fd(channel_fd) };

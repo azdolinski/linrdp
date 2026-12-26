@@ -110,19 +110,42 @@ pub(crate) fn forget(base: &Path, display: u16) -> anyhow::Result<()> {
     }
 }
 
-/// The user's session, but only if a keeper is still holding it.
+/// Whether the recorded desktop still runs, asked of the backend that
+/// serves it. The record names its own backend; a backend this build does
+/// not know cannot be probed and reads as dead.
+pub(crate) fn recorded_is_live(rec: &registry::SessionRecord) -> bool {
+    backends::by_id(&rec.backend).is_some_and(|backend| backend.is_live(rec))
+}
+
+/// The user's session, but only if its desktop answers.
 pub(crate) fn attach_live(
     base: &Path,
     user: &str,
     range: RangeInclusive<u16>,
 ) -> Option<registry::SessionRecord> {
-    attach_live_with(base, user, range, desktop_is_live)
+    match attach_live_with(base, user, range, recorded_is_live) {
+        Attach::Live(rec) => Some(rec),
+        _ => None,
+    }
+}
+
+/// What [`attach_live_with`] found.
+#[derive(Debug)]
+pub(crate) enum Attach {
+    /// The recorded desktop answered — serve this connection from it.
+    Live(registry::SessionRecord),
+    /// No record, or a dead one nobody holds: a new session may start.
+    None,
+    /// A record exists and a keeper holds it, but the desktop did not
+    /// answer: it is starting, or briefly wedged. A second desktop for the
+    /// same account is the wrong answer — the caller refuses instead.
+    KeptButUnresponsive(registry::SessionRecord),
 }
 
 /// [`attach_live`], with the desktop-liveness probe injected.
 ///
-/// Production passes [`desktop_is_live`], which performs the real X11
-/// handshake. Tests pass their own: standing up an X server that completes a
+/// Production passes [`recorded_is_live`], which asks the record's own
+/// backend. Tests pass their own: standing up an X server that completes a
 /// cookie handshake is not something a unit test can do, and faking liveness
 /// by holding the display lock is exactly the conflation this change exists
 /// to remove.
@@ -131,12 +154,27 @@ pub(crate) fn attach_live_with(
     user: &str,
     range: RangeInclusive<u16>,
     live: impl Fn(&registry::SessionRecord) -> bool,
-) -> Option<registry::SessionRecord> {
-    let rec = attach_existing(base, user, range)?;
+) -> Attach {
+    let Some(rec) = attach_existing(base, user, range) else {
+        return Attach::None;
+    };
     if !live(&rec) {
-        // The desktop really is gone; clear the record so create() starts clean.
-        let _ = forget(base, rec.display);
-        return None;
+        // A probe can fail for reasons short of death: the desktop may be
+        // mid-start, briefly wedged, or the handshake hit EMFILE/EAGAIN in
+        // this worker. Only a record nobody holds may be cleared — with the
+        // keeper alive, forgetting it orphaned a healthy session and built
+        // a second desktop for the same account on the next slot.
+        if keeper_is_gone(base, rec.display) {
+            // The desktop really is gone; clear the record so create() starts clean.
+            let _ = forget(base, rec.display);
+            return Attach::None;
+        }
+        tracing::warn!(
+            user,
+            display = rec.display,
+            "the recorded desktop did not answer, but its keeper is alive — refusing a second session; retry"
+        );
+        return Attach::KeptButUnresponsive(rec);
     }
     if keeper_is_gone(base, rec.display) {
         tracing::info!(
@@ -145,7 +183,7 @@ pub(crate) fn attach_live_with(
             "the desktop outlived its keeper — adopting it rather than starting a second one"
         );
     }
-    Some(rec)
+    Attach::Live(rec)
 }
 
 /// Which display this connection serves.
@@ -176,10 +214,11 @@ pub(crate) fn resolve_display_with(
         return ambient.to_owned();
     }
     match attach_live_with(base, user, range, live) {
-        Some(rec) => format!(":{}", rec.display),
-        // No ambient fallback: a user whose session is gone must be refused,
-        // not quietly shown the shared desktop.
-        None => String::new(),
+        Attach::Live(rec) => format!(":{}", rec.display),
+        // No ambient fallback: a user whose session is gone — or held by a
+        // keeper but not answering — must be refused, not quietly shown the
+        // shared desktop.
+        _ => String::new(),
     }
 }
 
@@ -223,6 +262,13 @@ fn create(
     // session.
     let lease = display_alloc::allocate(base, range)?;
     let display = lease.number;
+    // The number is ours (the claim is held from here on), but a record
+    // from a SIGKILLed predecessor on this slot may still exist. The keeper
+    // publishes a fresh one in a moment; until then `wait_for_record` would
+    // read the STALE one — for the same user it failed the liveness check
+    // below before this keeper ever started, and for another user the
+    // ownership check refused the login while the keeper built an orphan.
+    let _ = forget(base, display);
     let start = (spec.start)();
 
     // From here the keeper owns the claim. On failure the lease is dropped
@@ -252,8 +298,8 @@ fn create(
     // routed the client to a display with nothing on it. Refusing here costs
     // one handshake and turns a black screen into an error the log explains.
     anyhow::ensure!(
-        desktop_is_live(&rec),
-        "the session for {user} on :{display} did not survive start-up — see the X server log in {}",
+        recorded_is_live(&rec),
+        "the session for {user} on :{display} did not survive start-up — see the desktop log in {}",
         base.join(format!("display-{display}.log")).display()
     );
     Ok(rec)
@@ -424,20 +470,30 @@ pub(crate) fn attach_or_create(
     spec: &KeeperSpec<'_>,
 ) -> anyhow::Result<registry::SessionRecord> {
     let account = AccountLock::acquire(base, user)?;
-    if let Some(existing) = attach_live(base, user, range.clone()) {
-        // One account, one session. Switching `session.backend` while a
-        // session runs must not quietly start a second desktop of the other
-        // kind, nor serve this one through the wrong path.
-        anyhow::ensure!(
-            existing.backend == spec.backend,
-            "{user} already has a running {} (slot {}), and this login would be served a {} \
-             — log out of it first, or set session.backend back",
-            described(&existing.backend),
-            existing.display,
-            described(spec.backend),
-        );
-        tracing::info!(user, display = existing.display, "attached to the existing session");
-        return Ok(existing);
+    match attach_live_with(base, user, range.clone(), recorded_is_live) {
+        Attach::Live(existing) => {
+            // One account, one session. Switching `session.backend` while a
+            // session runs must not quietly start a second desktop of the other
+            // kind, nor serve this one through the wrong path.
+            anyhow::ensure!(
+                existing.backend == spec.backend,
+                "{user} already has a running {} (slot {}), and this login would be served a {} \
+                 — log out of it first, or set session.backend back",
+                described(&existing.backend),
+                existing.display,
+                described(spec.backend),
+            );
+            tracing::info!(user, display = existing.display, "attached to the existing session");
+            return Ok(existing);
+        }
+        // The keeper holds the slot but the desktop is not answering: it is
+        // starting or briefly wedged. Refuse — a second desktop for the same
+        // account is the bug this state used to produce.
+        Attach::KeptButUnresponsive(rec) => anyhow::bail!(
+            "{user} has a session on slot {} that is still starting or not answering — retry in a moment",
+            rec.display
+        ),
+        Attach::None => {}
     }
     create(base, user, password, range, size, spec, &account)
 }
@@ -625,9 +681,45 @@ mod tests {
         let base = temp_base("skipstale");
         seed(&base, "alice", 11);
         assert!(
-            attach_live_with(&base, "alice", 10..=20, |_| false).is_none(),
-            "a record with no desktop behind it must not be attached to"
+            matches!(attach_live_with(&base, "alice", 10..=20, |_| false), Attach::None),
+            "a record with no desktop and no keeper behind it must not be attached to"
         );
+        assert!(
+            registry::read_one(&base, 11).is_none(),
+            "and its record is cleared so the number can be reused"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A record whose desktop does not answer but whose keeper still holds
+    /// the slot is neither attached to nor forgotten: the session is
+    /// starting or briefly wedged, and clearing the record built a second
+    /// desktop for the same account while the first was fine.
+    #[test]
+    fn a_kept_but_unresponsive_record_is_refused_not_forgotten() {
+        let base = temp_base("keptbusy");
+        seed(&base, "alice", 11);
+        // Hold the slot's flock the way a live keeper does (the allocator
+        // itself refuses a number that already has a record).
+        use std::os::unix::io::AsRawFd as _;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(base.join("display-11.lock"))
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+        let found = attach_live_with(&base, "alice", 10..=20, |_| false);
+        assert!(
+            matches!(found, Attach::KeptButUnresponsive(ref rec) if rec.display == 11),
+            "the caller must refuse instead of creating a second session"
+        );
+        assert!(
+            registry::read_one(&base, 11).is_some(),
+            "the record of a kept session must survive the failed probe"
+        );
+        drop(lock);
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -242,6 +242,16 @@ impl super::DesktopBackend for GnomeHeadless {
         ID
     }
 
+    /// The desktop answers on its session bus; there is no X server to
+    /// handshake with (the record's `xauthority` is empty by design). With
+    /// the default X11 probe every reconnect on a headless GNOME session
+    /// read as dead, forgot the record and started a second desktop.
+    fn is_live(&self, rec: &super::super::registry::SessionRecord) -> bool {
+        rec.bus
+            .as_deref()
+            .is_some_and(|bus| std::os::unix::net::UnixStream::connect(bus).is_ok())
+    }
+
     fn describe(&self) -> &'static str {
         "per-user headless GNOME session"
     }
@@ -389,7 +399,7 @@ fn serve(keeper: crate::session::keeper_main::Keeper<'_>, launcher: Launcher) ->
     // The account's keyring, relayed onto the session's bus before anything
     // there can ask for it. Losing it costs saved passwords, not the session,
     // so a failure is logged and the session goes on.
-    let bridge_pid = match std::env::current_exe() {
+    let mut bridge_pid = match std::env::current_exe() {
         Ok(exe) => {
             let bridge = DesktopCommand {
                 program: exe.to_string_lossy().into_owned(),
@@ -416,8 +426,16 @@ fn serve(keeper: crate::session::keeper_main::Keeper<'_>, launcher: Launcher) ->
     let (shell_cmd, shell_env) = launch(launcher, &shell_command(&layout), &env, ids.uid);
     let shell_pid = match keeper::spawn_child(&shell_cmd, &shell_env, &ids, &shell_log) {
         Ok(pid) => pid,
-        Err(error) => return fail(&[bus_pid], &mut pam, error.context("start gnome-shell")),
+        Err(error) => {
+            // The bridge is already running: without it in the list it would
+            // be reparented to init and sit on a bus nothing else uses.
+            let mut failed = vec![bus_pid];
+            failed.extend(bridge_pid);
+            return fail(&failed, &mut pam, error.context("start gnome-shell"));
+        }
     };
+    // From here `bridge_pid` joins every failure path: a bridge left out of
+    // the list would be reparented to init and sit on a bus nothing uses.
 
     // Published only once Mutter answers: a record for a shell that never
     // came up is the black screen the X case learned to refuse.
@@ -428,8 +446,10 @@ fn serve(keeper: crate::session::keeper_main::Keeper<'_>, launcher: Launcher) ->
         &activation_env(&layout),
         core::time::Duration::from_secs(60),
     ) {
+        let mut failed = vec![shell_pid, bus_pid];
+        failed.extend(bridge_pid);
         return fail(
-            &[shell_pid, bus_pid],
+            &failed,
             &mut pam,
             error.context(format!("gnome-shell did not come up — see {}", shell_log.display())),
         );

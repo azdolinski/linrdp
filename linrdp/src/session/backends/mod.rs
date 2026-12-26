@@ -153,6 +153,17 @@ pub(crate) trait DesktopBackend: Sync {
         drop(keeper);
         anyhow::bail!("{} starts no sessions of its own", self.id())
     }
+
+    /// Whether the recorded desktop still runs.
+    ///
+    /// The default speaks X11: the display socket plus the session's cookie.
+    /// A backend whose desktop is not an X server (headless GNOME) overrides
+    /// this — with the X11 probe every reconnect on such a session read as
+    /// dead, forgot the record and started a SECOND desktop on the next slot.
+    /// Blocking: a short socket connect, not a handshake.
+    fn is_live(&self, rec: &super::registry::SessionRecord) -> bool {
+        super::desktop_is_live(rec)
+    }
 }
 
 /// Every kind this build can serve, in the order `auto` prefers them.

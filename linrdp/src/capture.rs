@@ -645,6 +645,10 @@ pub(crate) struct ScreenGrabber {
     damage: Option<damage::Damage>,
     /// Set once DAMAGE has been judged unusable — grab every poll, as before.
     damage_ok: bool,
+    /// Whether the DAMAGE setup was attempted on this connection. A failed
+    /// setup must not re-probe: retrying and logging on every poll put a
+    /// full round-trip and a log line into each frame.
+    damage_tried: bool,
     /// The next poll grabs unconditionally (first grab, reconnect, resize).
     force_grab: bool,
     /// Fixed desktop size (`session.fixed_size`): when set, the grabber re-asserts
@@ -676,6 +680,7 @@ impl ScreenGrabber {
             shm_broken: false,
             damage: None,
             damage_ok: false,
+            damage_tried: false,
             force_grab: true,
             fixed_size: None,
             next_size_check: Instant::now(),
@@ -733,6 +738,7 @@ impl ScreenGrabber {
                 // Same for the damage object (connection-scoped resource).
                 self.damage = None;
                 self.damage_ok = false;
+                self.damage_tried = false;
                 self.force_grab = true;
                 true
             }
@@ -986,7 +992,8 @@ impl ScreenGrabber {
     /// behavior). Pending events are drained; anything that is not a damage
     /// notification is discarded.
     fn damage_pending(&mut self) -> bool {
-        if !self.damage_ok && self.damage.is_none() {
+        if !self.damage_ok && !self.damage_tried {
+            self.damage_tried = true;
             self.damage_ok = self.setup_damage();
             if !self.damage_ok {
                 tracing::warn!("X DAMAGE unavailable — capturing with blind polling");
