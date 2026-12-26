@@ -109,6 +109,13 @@ impl Store {
     /// A client already known goes to its worker. Otherwise only a SYN whose
     /// cookieHash a worker of this listener registered starts a route;
     /// anything else, from anyone, is not ours to deliver.
+    ///
+    /// The request entry itself STAYS until the worker exits: per
+    /// [MS-RDPEMT] 3.2.1 the store is only cleared once the connection is
+    /// handed off by its Tunnel Create Request — a handshake that failed
+    /// after the SYN (lost SYN+ACK retransmissions, TLS, accept timeout)
+    /// leaves the client retrying from a NEW source port, and removing
+    /// the entry on first sight dropped that retry on the floor.
     pub(crate) fn route(
         &mut self,
         listener: usize,
@@ -123,9 +130,6 @@ impl Store {
         if registered_on != listener {
             return None;
         }
-        // The request is answered: [MS-RDPEMT] 3.2.1 keeps a Connection Store
-        // entry only until its connection is handed off.
-        self.requests.remove(&hash);
         self.clients.insert((listener, peer), pid);
         Some(pid)
     }
@@ -266,7 +270,16 @@ mod tests {
         assert_eq!(store.route(0, b, || None), Some(200));
 
         let c = addr("192.168.1.3:50000");
-        assert_eq!(store.route(0, c, || Some([1; 32])), None, "a request is answered once");
+        // MS-RDPEMT 3.2.1: the store entry lives until the Tunnel Create
+        // Request hands the connection off — a client whose handshake failed
+        // after the SYN retries from a NEW source port and must still reach
+        // the worker whose request it answers. (Removing the entry on first
+        // sight dropped that retry on the floor.)
+        assert_eq!(
+            store.route(0, c, || Some([1; 32])),
+            Some(100),
+            "a retry from a new port still reaches the same worker"
+        );
     }
 
     /// A worker that exits gives up its request and its clients; a SYN nobody

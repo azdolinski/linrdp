@@ -10,7 +10,7 @@
 //! - small damage (typing, cursor, UI): a lossless ClearCodec rectangle;
 //! - large damage (video, scrolling): a full-frame **H.264** encode
 //!   (OpenH264, camera-class coding tools with multi-threaded size-limited
-//!   slices, bitrate-target rate control). Clients with cap version >= 10.6
+//!   slices, bitrate-target rate control). Clients with cap version >= 10.1
 //!   get **AVC444v2** — full-resolution chroma, dual-view encoding — while
 //!   the rest get AVC420.
 //!
@@ -713,7 +713,8 @@ struct EgfxUpdates {
     /// meaning by one word, "allowed" against "negotiated", and they used to
     /// meet on two adjacent lines with only an env var to tell them apart.
     avc444v2_allowed: bool,
-    /// Client negotiated cap version >= 10.6 AND the operator allows it: the
+    /// Client negotiated cap version >= 10.1 (MS-RDPEGFX 1.7) AND the
+    /// operator allows it: the
     /// AVC444v2 chroma layout may be used for motion frames.
     avc444v2_enabled: bool,
     /// MS-RDPEGFX 2.2.4.1 ClearCodec `seqNumber` for this session: the first
@@ -1229,8 +1230,21 @@ impl EgfxUpdates {
             self.cursor_next_index += 1;
             idx
         } else {
-            match self.cursor_cache.iter().min_by_key(|(_, e)| e.last_used) {
-                Some((_, evicted)) => evicted.cache_index,
+            // The evicted entry must leave the map, not just lend its slot:
+            // leaving it aliased two shapes to one cache_index, so a
+            // returning shape could be served the sprite the client now
+            // holds there — a wrong cursor — and the map grew for every
+            // shape ever seen in the session.
+            let evicted = self
+                .cursor_cache
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(hash, entry)| (*hash, entry.cache_index));
+            match evicted {
+                Some((evicted_hash, idx)) => {
+                    self.cursor_cache.remove(&evicted_hash);
+                    idx
+                }
                 None => return None, // zero-size cache reported nonzero: bail
             }
         };
@@ -1540,7 +1554,11 @@ impl EgfxUpdates {
             return;
         }
         let still_unacked = server.frames_is_unacked(sent);
-        let oldest_unacked = server.frames_oldest_unacked_age();
+        // Only the CARRIER's own age condemns it. A different frame the
+        // client never confirmed must not retire every later carrier the
+        // moment it ships (the global-oldest check did exactly that: one
+        // dropped frame turned into a full repaint + IDR per tick).
+        let carrier_age = server.frames_frame_age(sent);
         drop(server);
 
         if !still_unacked {
@@ -1563,9 +1581,10 @@ impl EgfxUpdates {
             return;
         }
 
-        // Still outstanding: if the carrier has sat unacknowledged too long,
-        // treat it as lost — repaint everything losslessly from a clean IDR.
-        if oldest_unacked.is_some_and(|age| age >= ACK_STALE_AFTER) {
+        // Still outstanding: if the carrier itself has sat unacknowledged
+        // too long, treat it as lost — repaint everything losslessly from a
+        // clean IDR.
+        if carrier_age.is_some_and(|age| age >= ACK_STALE_AFTER) {
             tracing::warn!(
                 sent,
                 stale_for_secs = ACK_STALE_AFTER.as_secs(),
@@ -1577,6 +1596,17 @@ impl EgfxUpdates {
             }
             self.debt_sent_frame = None;
             self.debt_sent_covers = None;
+            // The repaint is a normal send and must pass the backpressure
+            // gate — but the very frames that stopped being confirmed are
+            // what hold the window shut. Retire every frame at least as old
+            // as the carrier: the client has moved past them (or discarded
+            // them), and the full lossless repaint supersedes their content.
+            let mut server = handle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let retired = server.frames_expire_older_than(ACK_STALE_AFTER);
+            drop(server);
+            if retired > 0 {
+                tracing::debug!(retired, "EGFX: retired stale unacknowledged frames to unblock backpressure");
+            }
         }
     }
 
@@ -1736,7 +1766,8 @@ impl EgfxUpdates {
             tracing::warn!("EGFX: client has AVC disabled — using lossless ClearCodec only");
         }
         // AVC444v2 (4:4:4 color) needs both halves: `features.avc444v2` in the
-        // configuration, and a client that negotiated cap version >= 10.6.
+        // configuration, and a client that negotiated cap version >= 10.1
+        // (MS-RDPEGFX 1.7: the YUV444v2 layout is implied by VERSION101).
         self.avc444v2_enabled = server.supports_avc444v2() && self.avc444v2_allowed;
 
         // The surface is the REAL desktop, never the 16-aligned encoder size.

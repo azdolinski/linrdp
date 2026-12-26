@@ -74,6 +74,7 @@ use crate::pdu::{
     CapabilitiesAdvertisePdu, CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags,
     CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type, Codec2Type,
     CreateSurfacePdu, DeleteSurfacePdu, Encoding, EndFramePdu, FrameAcknowledgePdu, GfxPdu, MapSurfaceToOutputPdu,
+    MAX_RESET_GRAPHICS_WIDTH_HEIGHT,
     PixelFormat, QoeFrameAcknowledgePdu, ResetGraphicsPdu, StartFramePdu, Timestamp, WireToSurface1Pdu,
     WireToSurface2Pdu, encode_avc420_bitmap_stream,
 };
@@ -817,6 +818,38 @@ impl FrameTracker {
             .max()
     }
 
+    /// Age of ONE frame still awaiting its acknowledgment. Debt retirement
+    /// must judge the carrier by its own age — condemning every later
+    /// carrier because some other frame was never confirmed turns one
+    /// dropped frame into a storm of full repaints.
+    pub fn frame_age(&self, frame_id: u32) -> Option<Duration> {
+        self.unacknowledged
+            .get(&frame_id)
+            .map(|info| info.sent_at.elapsed())
+    }
+
+    /// Retire every frame at least `min_age` old from the unacknowledged
+    /// set. The recovery path for a client that stopped confirming: those
+    /// frames will never be acked, and leaving them in place pins
+    /// backpressure on forever — the full lossless repaint that follows
+    /// supersedes their content anyway. Returns how many were retired.
+    pub fn expire_older_than(&mut self, min_age: Duration) -> usize {
+        let before = self.unacknowledged.len();
+        self.unacknowledged.retain(|_, info| info.sent_at.elapsed() < min_age);
+        before - self.unacknowledged.len()
+    }
+
+    /// Forget frame bookkeeping WITHOUT touching the acknowledgment mode.
+    /// A mid-session resize deletes every surface, so no outstanding frame
+    /// can be acked anymore — but the client's SUSPEND choice
+    /// (MS-RDPEGFX 3.2.5.13) outlives the resize. Resetting `ack_suspended`
+    /// here made the server track frames a suspended client will never
+    /// confirm, pinning backpressure on after `max_in_flight` frames.
+    pub fn forget_frames(&mut self) {
+        self.unacknowledged.clear();
+        self.untracked_before = None;
+    }
+
     /// Clear all tracking state
     pub fn clear(&mut self) {
         self.unacknowledged.clear();
@@ -866,17 +899,29 @@ impl CodecCapabilities {
                 small_cache: flags.contains(CapabilitiesV81Flags::SMALL_CACHE),
                 thin_client: flags.contains(CapabilitiesV81Flags::THIN_CLIENT),
             },
-            CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags } => Self {
+            CapabilitySet::V10 { flags } => Self {
                 avc420: !flags.contains(CapabilitiesV10Flags::AVC_DISABLED),
                 avc444: !flags.contains(CapabilitiesV10Flags::AVC_DISABLED),
                 avc444v2: false,
                 small_cache: flags.contains(CapabilitiesV10Flags::SMALL_CACHE),
                 thin_client: false,
             },
+            // MS-RDPEGFX 1.7: "Usage of the MPEG-4 AVC/H.264 Codec in
+            // YUV444v2 mode is implied by the RDPGFX_CAPSET_VERSION101
+            // structure" — and inherited by every later version. Reading it
+            // as a 10.6+ feature skipped the layout for clients that
+            // advertise 10.1–10.5 and support it.
+            CapabilitySet::V10_2 { flags } => Self {
+                avc420: !flags.contains(CapabilitiesV10Flags::AVC_DISABLED),
+                avc444: !flags.contains(CapabilitiesV10Flags::AVC_DISABLED),
+                avc444v2: !flags.contains(CapabilitiesV10Flags::AVC_DISABLED),
+                small_cache: flags.contains(CapabilitiesV10Flags::SMALL_CACHE),
+                thin_client: false,
+            },
             CapabilitySet::V10_1 => Self {
                 avc420: true,
                 avc444: true,
-                avc444v2: false,
+                avc444v2: true,
                 small_cache: false,
                 thin_client: false,
             },
@@ -884,7 +929,7 @@ impl CodecCapabilities {
                 // V10.3 lacks SMALL_CACHE flag
                 avc420: !flags.contains(CapabilitiesV103Flags::AVC_DISABLED),
                 avc444: !flags.contains(CapabilitiesV103Flags::AVC_DISABLED),
-                avc444v2: false,
+                avc444v2: !flags.contains(CapabilitiesV103Flags::AVC_DISABLED),
                 small_cache: false,
                 thin_client: flags.contains(CapabilitiesV103Flags::AVC_THIN_CLIENT),
             },
@@ -892,7 +937,7 @@ impl CodecCapabilities {
             | CapabilitySet::V10_5 { flags } => Self {
                 avc420: !flags.contains(CapabilitiesV104Flags::AVC_DISABLED),
                 avc444: !flags.contains(CapabilitiesV104Flags::AVC_DISABLED),
-                avc444v2: false,
+                avc444v2: !flags.contains(CapabilitiesV104Flags::AVC_DISABLED),
                 small_cache: flags.contains(CapabilitiesV104Flags::SMALL_CACHE),
                 thin_client: flags.contains(CapabilitiesV104Flags::AVC_THIN_CLIENT),
             },
@@ -1488,6 +1533,16 @@ impl GraphicsPipelineServer {
             return;
         }
 
+        // MS-RDPEGFX 2.2.2.14: width/height "the maximum allowed ... is
+        // 32766 pixels" — the decoder rejects anything larger, so an
+        // oversized value must not go on the wire in the first place.
+        if u32::from(width) > MAX_RESET_GRAPHICS_WIDTH_HEIGHT
+            || u32::from(height) > MAX_RESET_GRAPHICS_WIDTH_HEIGHT
+        {
+            warn!(width, height, "ResetGraphics exceeds the 32766 px limit — refused");
+            return;
+        }
+
         debug!(width, height, monitors = monitors.len(), "Initiating resize");
 
         self.state = ServerState::Resizing;
@@ -1499,7 +1554,9 @@ impl GraphicsPipelineServer {
             self.delete_surface(id);
         }
 
-        self.frames.clear();
+        // The surfaces are gone, so no outstanding frame can ever be
+        // acknowledged — but the client's SUSPEND choice outlives a resize.
+        self.frames.forget_frames();
 
         self.output_queue.push_back(GfxPdu::ResetGraphics(ResetGraphicsPdu {
             width: u32::from(width),
@@ -1541,6 +1598,17 @@ impl GraphicsPipelineServer {
 
     pub fn frames_total_acked(&self) -> u64 {
         self.frames.total_acked()
+    }
+
+    /// Age of one specific unacknowledged frame, if it is still outstanding.
+    pub fn frames_frame_age(&self, frame_id: u32) -> Option<std::time::Duration> {
+        self.frames.frame_age(frame_id)
+    }
+
+    /// Retire every unacknowledged frame at least `min_age` old (the
+    /// stale-ack watchdog's recovery — see FrameTracker::expire_older_than).
+    pub fn frames_expire_older_than(&mut self, min_age: std::time::Duration) -> usize {
+        self.frames.expire_older_than(min_age)
     }
 
     pub fn frames_oldest_unacked_age(&self) -> Option<std::time::Duration> {
@@ -2838,6 +2906,46 @@ mod queue_depth_tests {
         tracker.clear();
         assert!(!tracker.is_unacked(frame));
         assert!(!tracker.acks_suspended());
+    }
+
+    /// A mid-session resize deletes every surface: outstanding frames can
+    /// never be acked, but the client's SUSPEND choice outlives the resize.
+    /// Forgetting frames must NOT reset the acknowledgment mode — a server
+    /// that starts tracking again for a suspended client pins backpressure
+    /// on after max_in_flight frames, freezing the picture for good.
+    #[test]
+    fn forgetting_frames_keeps_the_suspend_mode() {
+        let mut tracker = FrameTracker::new();
+        let frame = tracker.begin_frame(T0);
+        tracker.acknowledge(frame, super::SUSPEND_FRAME_ACK_QUEUE_DEPTH);
+        assert!(tracker.acks_suspended());
+
+        tracker.forget_frames();
+        assert!(tracker.acks_suspended(), "the client's opt-out survives a resize");
+        assert!(tracker.oldest_unacked_age().is_none());
+    }
+
+    /// The stale-ack watchdog judges a carrier by ITS OWN age — one frame
+    /// the client never confirmed must not condemn every later carrier —
+    /// and retires the stale frames so backpressure can release.
+    #[test]
+    fn frame_age_is_per_frame_and_expiry_retires_only_the_stale() {
+        let mut tracker = FrameTracker::new();
+        let old = tracker.begin_frame(T0);
+        // Age the first frame artificially past the watchdog horizon.
+        if let Some(info) = tracker.unacknowledged.get_mut(&old) {
+            info.sent_at = Instant::now() - Duration::from_secs(10);
+        }
+        let fresh = tracker.begin_frame(T0);
+
+        assert!(tracker.frame_age(old).is_some_and(|age| age >= Duration::from_secs(10)));
+        assert!(tracker.frame_age(fresh).is_some_and(|age| age < Duration::from_secs(1)));
+        assert!(tracker.frame_age(9999).is_none(), "an acked/unknown id has no age");
+
+        let retired = tracker.expire_older_than(Duration::from_secs(5));
+        assert_eq!(retired, 1);
+        assert!(!tracker.is_unacked(old), "the stale frame is retired");
+        assert!(tracker.is_unacked(fresh), "the fresh frame stays tracked");
     }
 
     /// A client that suspended acknowledgements reports no depth at all —

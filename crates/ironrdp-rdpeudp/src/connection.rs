@@ -699,8 +699,20 @@ impl RdpeudpConnection {
                 // mstsc completes the handshake with its first v2-framed
                 // packet instead: an ACK carrying the start of the TLS
                 // ClientHello as data (MS-RDPEUDP 3.1.5.1.1 allows source
-                // packets appended to the ACK). Transition first so the v2
-                // receive window exists, then process the packet normally.
+                // packets appended to the ACK). Only a packet that ACKS our
+                // SYN+ACK may complete the handshake (3.1.5.2): a data-only
+                // packet in SynReceived is not a valid transition, and
+                // establishing on it created a receive window for a peer
+                // that never confirmed our sequence number.
+                {
+                    let (_prefix, packet_bytes) =
+                        decode_with_prefix(wire).map_err(RdpeudpError::prefix)?;
+                    let packet: V2Packet = decode(packet_bytes).map_err(RdpeudpError::decode)?;
+                    if packet.ack.is_none() && packet.ack_vector.is_none() {
+                        // A data-only packet cannot complete the handshake.
+                        return Ok(());
+                    }
+                }
                 self.transition_to_established(now);
                 self.handle_v2_packet(wire, now)
             }
@@ -1151,6 +1163,15 @@ impl RdpeudpConnection {
             // v1 fields, so "no ACK flag" means "not a bare v1 ACK", not a
             // protocol violation.
             return Ok(false);
+        }
+        // The ACK must confirm OUR SYN+ACK: its snSourceAck is the sequence
+        // number we advertised (MS-RDPEUDP 3.1.5.2 — "the server receives an
+        // ACK for the SYN+ACK datagram sent"; 5.1.1 — datagrams with sequence
+        // numbers outside the advertised window are not processed). A stray
+        // or forged ACK with a different value must not establish the
+        // connection: drop it and keep waiting for the real one.
+        if datagram.header.sn_source_ack != self.config.initial_sequence_number {
+            return Ok(true);
         }
 
         self.sample_handshake_rtt(now);

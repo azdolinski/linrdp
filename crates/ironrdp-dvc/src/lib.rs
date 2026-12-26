@@ -125,7 +125,11 @@ pub fn encode_dvc_messages(
     let mut res = Vec::new();
     for msg in messages {
         let total_length = msg.size();
-        let needs_splitting = total_length >= DrdynvcDataPdu::MAX_DATA_SIZE;
+        // MS-RDPEDYC 2.2.3.2: a message of up to AND INCLUDING 1,590 bytes
+        // goes in a single DYNVC_DATA; only a longer one needs
+        // DATA_FIRST + DATA. `>=` fragmented exactly-1590 messages against
+        // the spec's threshold.
+        let needs_splitting = total_length > DrdynvcDataPdu::MAX_DATA_SIZE;
 
         let msg = encode_vec(msg.as_ref())?;
         let mut off = 0;

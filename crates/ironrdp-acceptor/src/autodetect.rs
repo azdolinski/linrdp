@@ -102,6 +102,16 @@ impl ConnectTimeAutoDetection {
     ) -> ConnectorResult<Written> {
         match self.step {
             Step::SendRttRequest => {
+                // Stamp the send time NOW: MS-RDPBCGR 3.3.5.14 — "When
+                // sending an RTT Measure Request the server MUST save the
+                // timestamp (the current system time in milliseconds)".
+                // `new()` received the Client Info arrival, but credential
+                // validation (PAM — seconds, possibly) runs between that and
+                // this send; stamping from the earlier instant inflated
+                // every RTT sample by the logon time.
+                if received_at.is_some() {
+                    self.rtt_sent_at = received_at;
+                }
                 let written = self.send(AutoDetectRequest::rtt_connect_time(RTT_SEQUENCE), output)?;
                 self.step = Step::WaitRttResponse;
                 Written::from_size(written)

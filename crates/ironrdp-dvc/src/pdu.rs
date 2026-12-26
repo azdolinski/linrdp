@@ -944,6 +944,19 @@ impl CreationStatus {
     pub const NOT_FOUND: Self = Self(0xC0000225);
     pub const NO_LISTENER: Self = Self(0xC0000001);
 
+    /// MS-RDPEDYC 2.2.2.2: the field is a 32-bit signed HRESULT — "A zero
+    /// or positive value indicates success; a negative value indicates
+    /// failure". Comparing against OK alone treated every positive code
+    /// (S_FALSE or any informational status) as a refused channel.
+    pub const fn is_success(self) -> bool {
+        #[expect(
+            clippy::as_conversions,
+            reason = "the wire field is a signed HRESULT by definition"
+        )]
+        let signed = self.0 as i32;
+        signed >= 0
+    }
+
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: Self::size());
         dst.write_u32(self.0);

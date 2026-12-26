@@ -12,8 +12,8 @@ use pdu::gcc::ChannelName;
 use tracing::{debug, warn};
 
 use crate::pdu::{
-    CapabilitiesRequestPdu, CapsVersion, ClosePdu, CreateRequestPdu, CreationStatus, DrdynvcClientPdu,
-    DrdynvcServerPdu, SoftSyncChannelList, SoftSyncRequestPdu, SoftSyncTunnelType,
+    CapabilitiesRequestPdu, CapsVersion, ClosePdu, CreateRequestPdu, DrdynvcClientPdu, DrdynvcServerPdu,
+    SoftSyncChannelList, SoftSyncRequestPdu, SoftSyncTunnelType,
 };
 use crate::{CompleteData, DvcProcessor, DynamicChannelMut, DynamicChannelRef, encode_dvc_messages};
 
@@ -660,7 +660,7 @@ impl SvcProcessor for DrdynvcServer {
                 if c.state != ChannelState::Creation {
                     return Err(pdu_other_err!("invalid channel state"));
                 }
-                if create_resp.creation_status() != CreationStatus::OK {
+                if !create_resp.creation_status().is_success() {
                     let name = c.processor.channel_name();
                     let status = create_resp.creation_status();
                     warn!(channel_id = ?id, %name, ?status, "DVC channel creation failed");
