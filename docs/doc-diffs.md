@@ -12,6 +12,19 @@ Legenda werdyktów:
 - 🛠 **NAPRAWIONE** — rozbieżność usunięta w serii commitów po audycie (patrz fix-log niżej).
 - ↩ **KOREKTA** — werdykt rundy 1 okazał się błędny lub niepełny; poprawiony w rundzie 2 (obok numer PR z naprawą).
 
+## Runda 3 (2026-12-26) — delta review
+
+Zakres: przegląd zmian z commita `77499e2` (fix ghostów: debt na FrameAcknowledge) względem aktualnych rewizji na dysku — **[MS-RDPEGFX]** regenerowany z `[MS-RDPEGFX]-260511.docx`, porównanie sekcji 2.2.2.13, 3.2.1.2, 3.2.5.13, 2.2.4.6, 3.3.8.3.3, 2.2.4.1.
+
+| # | Spec | Znalezisko | Werdykt |
+|---|---|---|---|
+| 1 | MS-RDPEGFX 3.2.5.13 | Uznano acki za kumulatywne (`max_acked_frame_id >= carrier` spłacał dług). Spec: „the frame ID specified in the frameId field MUST be removed from the Unacknowledged Frames ADM element" — **ack usuwa dokładnie ten id**, nie wszystko do niego. Klient pomijający ack porzuconej klatki i ackujący następną spowodowałby fałszywe spłacenie długu. | 🔴 → 🛠 naprawione: per-frame `is_unacked(carrier)`, watermark usunięty; testy przepisane na semantykę per-frame. |
+| 2 | MS-RDPEGFX 2.2.4.6 | LC=1 (LUMA-only) w AVC444V2: „The Chroma420 frame corresponding to the updates in the YUV420 frame is sent ... in subsequent frames if required" — tryb legalny; wymuszony IDR po nim to wzmacniacz odporności, nie odstępstwo. | ✅ |
+| 3 | MS-RDPEGFX 3.2.5.13 (suspend) | „MUST clear the Unacknowledged Frames ADM element and MUST NOT expect any further ... MUST NOT wait or block" — reconcile wraca do semantyki oferty, watchdog nie blokuje (nic nie śledzi). | ✅ |
+| 4 | MS-RDPEGFX 3.3.8.3.3 / 2.2.4.1 | regionRects jako maska po konwersji makrobloków; seqNumber ClearCodec licznikiem sesji — bez zmian od rundy 2. | ✅ |
+
+Poza deltą `77499e2` nie znaleziono nowych rozbieżności; otwarte pozycje z rund 1–2 pozostają nie-normatywne (SVC chunking, stub sound, KANA lock).
+
 ## Runda 2
 
 Runda 1 objęła tylko [MS-RDPBCGR] i [MS-RDPEA]. Runda 2 porównała serwer także z [MS-RDPEDYC], [MS-RDPEGFX], [MS-RDPEAI], [MS-RDPEMT], [MS-RDPEUDP] i [MS-RDPEDISP]. Wyszło 17 problemów, zebranych w issue #7. Każdy naprawiono w osobnym PR, z testem na bajtach PDU albo na sekwencji wymiany.

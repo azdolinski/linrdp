@@ -1539,16 +1539,17 @@ impl EgfxUpdates {
             self.debt_sent_covers = None;
             return;
         }
-        let acked = server.frames_max_acked_id();
+        let still_unacked = server.frames_is_unacked(sent);
         let oldest_unacked = server.frames_oldest_unacked_age();
         drop(server);
 
-        if acked.is_some_and(|id| id >= sent) {
-            // The carrier (and, by the ack's cumulative ordering, everything
-            // before it) is presented. A whole-screen carrier settles any
-            // debt; a region carrier settles it exactly when nothing has
-            // been folded in on top — a grown union goes out with the next
-            // grab as a fresh carrier.
+        if !still_unacked {
+            // The carrier's own FrameAcknowledge arrived (per-frame, per
+            // MS-RDPEGFX 3.2.5.13 — a later frame's ack says nothing about
+            // this one). A whole-screen carrier settles any debt; a region
+            // carrier settles it exactly when nothing has been folded in on
+            // top — a grown union goes out with the next grab as a fresh
+            // carrier.
             let settled = match self.debt_sent_covers {
                 None | Some(None) | Some(Some(DebtCover::WholeScreen)) => true,
                 Some(Some(DebtCover::Region(rect))) => self.debt_rect == Some(rect),
@@ -2357,11 +2358,11 @@ impl EgfxUpdates {
                     let server = g.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     (
                         server.frames_in_flight(),
-                        server.frames_max_acked_id(),
+                        server.frames_total_acked(),
                         server.frames_acks_suspended(),
                     )
                 })
-                .unwrap_or((0, None, false));
+                .unwrap_or((0, 0, false));
             let debt: String = DebtCause::NAMES
                 .iter()
                 .zip(self.stat_debt.iter())
@@ -2377,7 +2378,7 @@ impl EgfxUpdates {
                 full_paints = self.stat_full_paints,
                 bytes = self.stat_bytes,
                 in_flight,
-                acked = ?acked,
+                acked,
                 acks_suspended,
                 debt_carrier,
                 damaged_grabs = self.stat_damaged_grabs,
