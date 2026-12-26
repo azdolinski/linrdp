@@ -174,6 +174,27 @@ pub(crate) fn attach_live_with(
             display = rec.display,
             "the recorded desktop did not answer, but its keeper is alive — refusing a second session; retry"
         );
+        // The refusal must not outlive a genuinely wedged desktop. Each
+        // login is a fresh worker process, so the "unresponsive since"
+        // moment lives in a marker file next to the record: past the limit
+        // the record is given up on and a fresh session starts (the wedged
+        // display keeps its number — the allocator skips a served socket).
+        let marker = unresponsive_marker(base, rec.display);
+        let since = std::fs::metadata(&marker).and_then(|m| m.modified()).unwrap_or_else(|_| {
+            let _ = std::fs::write(&marker, b"unresponsive since this file's mtime\n");
+            std::time::SystemTime::now()
+        });
+        if since.elapsed().unwrap_or_default() >= UNRESPONSIVE_LIMIT {
+            tracing::warn!(
+                user,
+                display = rec.display,
+                limit_secs = UNRESPONSIVE_LIMIT.as_secs(),
+                "the desktop has not answered for the whole grace period with its keeper alive — giving up on its record"
+            );
+            let _ = std::fs::remove_file(&marker);
+            let _ = forget(base, rec.display);
+            return Attach::None;
+        }
         return Attach::KeptButUnresponsive(rec);
     }
     if keeper_is_gone(base, rec.display) {
@@ -183,7 +204,18 @@ pub(crate) fn attach_live_with(
             "the desktop outlived its keeper — adopting it rather than starting a second one"
         );
     }
+    let _ = std::fs::remove_file(unresponsive_marker(base, rec.display));
     Attach::Live(rec)
+}
+
+/// How long a kept-but-unresponsive desktop may refuse logins before its
+/// record is given up on. Short enough that a wedged desktop does not lock
+/// an account out for good, long enough that a slow start (or a transient
+/// probe failure) is never mistaken for one.
+const UNRESPONSIVE_LIMIT: core::time::Duration = core::time::Duration::from_secs(120);
+
+fn unresponsive_marker(base: &Path, display: u16) -> std::path::PathBuf {
+    base.join(format!("display-{display}.unresponsive"))
 }
 
 /// Which display this connection serves.
@@ -731,6 +763,21 @@ mod tests {
             registry::read_one(&base, 11).is_some(),
             "the record of a kept session must survive the failed probe"
         );
+
+        // Past the grace period the refusal ends: the record is given up on
+        // and a fresh session may start elsewhere.
+        let marker = unresponsive_marker(&base, 11);
+        assert!(marker.exists(), "the first refusal stamps the marker");
+        let file = std::fs::OpenOptions::new().write(true).open(&marker).unwrap();
+        file.set_modified(std::time::SystemTime::now() - UNRESPONSIVE_LIMIT - core::time::Duration::from_secs(1))
+            .unwrap();
+        drop(file);
+        assert!(
+            matches!(attach_live_with(&base, "alice", 10..=20, |_| false), Attach::None),
+            "a desktop wedged past the grace period no longer refuses logins"
+        );
+        assert!(registry::read_one(&base, 11).is_none(), "its record is cleared");
+
         drop(lock);
         let _ = std::fs::remove_dir_all(&base);
     }

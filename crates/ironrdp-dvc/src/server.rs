@@ -501,6 +501,24 @@ impl DrdynvcServer {
         )
     }
 
+    /// Give up on a Soft-Sync the client never answered.
+    ///
+    /// MS-RDPEDYC 3.2.5.3.1: "If the client DVC manager does not send a
+    /// Soft-Sync Response PDU, then all dynamic virtual channel data MUST be
+    /// sent over the DRDYNVC static virtual channel." The response is a
+    /// SHOULD, not a MUST — a client that stays silent must not leave the
+    /// moved channels suspended between TCP (flushed) and a tunnel nobody
+    /// confirmed. Routes go back to TCP and the state returns to Idle, so a
+    /// later request may try again. Frames that waited for the response are
+    /// dropped: a client that never confirmed the tunnel was never asked to
+    /// send on it.
+    pub fn abandon_soft_sync(&mut self) {
+        self.outgoing_tunnel_channels.clear();
+        self.incoming_tunnel_channels.clear();
+        self.early_tunnel_frames.clear();
+        self.soft_sync_state = SoftSyncState::Idle;
+    }
+
     /// Processes raw DRDYNVC data received through an established multitransport tunnel.
     ///
     /// MS-RDPEDYC 3.3.5.3.2: the server "MUST NOT begin to read dynamic

@@ -212,11 +212,34 @@ fn reaped(pid: i32) -> Option<i32> {
     (seen == pid).then_some(status)
 }
 
+/// Close every descriptor above stderr — in a forked child, right before
+/// exec. `/proc/self/fd` is read first and closed afterwards: closing the
+/// directory's own descriptor mid-iteration ends the iteration early.
+fn close_inherited_fds() {
+    let fds: Vec<i32> = std::fs::read_dir("/proc/self/fd")
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()))
+                .filter(|fd| *fd > 2)
+                .collect()
+        })
+        .unwrap_or_default();
+    for fd in fds {
+        // SAFETY: our own descriptors, closed exactly once; errors (already
+        // closed, the read_dir fd itself) are irrelevant here.
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
 /// Start `cmd` as a direct child, running as `user`, and return its pid.
 ///
 /// Used by the keeper, which stays alive to supervise what it starts: the
 /// child is reapable and its death is observable, which is what lets the
-/// keeper end the session when the X server exits.
+/// keeper end the session when the X server exits. Every descriptor above
+/// stderr is closed in the child before exec — see `close_inherited_fds`.
 pub(crate) fn spawn_child(
     cmd: &DesktopCommand,
     env: &[(String, String)],
@@ -243,6 +266,14 @@ pub(crate) fn spawn_child(
         0 => {
             restore_default_sigchld();
             redirect_stdio(&log_c);
+            // Close every other descriptor before exec: the display and
+            // account locks reached the keeper WITHOUT CLOEXEC (they had to
+            // survive the exec into the keeper), and a plain fork+execve
+            // here spread them into the desktop's own children. An X server
+            // or gnome-shell holding the display lock kept `keeper_is_gone`
+            // false after the keeper was killed, so a dead desktop's record
+            // was never recovered and its account stayed locked.
+            close_inherited_fds();
             if crate::session::privilege::drop_to(user).is_err() {
                 // SAFETY: _exit is async-signal-safe and never returns.
                 unsafe { libc::_exit(1) };

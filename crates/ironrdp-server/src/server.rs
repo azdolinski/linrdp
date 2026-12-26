@@ -105,6 +105,14 @@ const SLOWPATH_TILE_BYTES: u32 = 48 * 1024;
 /// reconnects (immediately, if it holds an auto-reconnect cookie).
 const FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the server waits for the Soft-Sync Response before moving the
+/// channels back to TCP. MS-RDPEDYC 3.2.5.3.1 makes the response a SHOULD,
+/// not a MUST — and requires the data to travel the static channel when it
+/// does not come. Ten seconds mirrors the DVC creation timeout the spec
+/// sets in 3.3.3.1: a client that has not answered by then is not slow, it
+/// is not going to.
+const SOFT_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Monotonic milliseconds since first use, for feeding the auto-detect state machine.
 ///
 /// The clock lives here, in the I/O driver, rather than inside [`AutoDetectManager`]:
@@ -826,8 +834,13 @@ pub struct RdpServer {
     udp_autodetect_tx: Option<mpsc::Sender<Vec<u8>>>,
     /// Data of the channels a Soft-Sync Request moved, written before the
     /// client's Soft-Sync Response: held back, in order, and sent through the
-    /// tunnel once the response arrives (see `write_dvc_messages`).
-    tunnel_backlog: Vec<Vec<u8>>,
+    /// tunnel once the response arrives (see `write_dvc_messages`). Kept as
+    /// the original messages, not pre-encoded: if the response never comes
+    /// they must still be sendable over TCP, framed.
+    tunnel_backlog: Vec<SvcMessage>,
+    /// When the Soft-Sync Request went out — the clock on a response the
+    /// spec makes a SHOULD, not a MUST (MS-RDPEDYC 3.2.5.3.1).
+    soft_sync_requested_at: Option<Instant>,
     /// Whether the client has confirmed the multitransport tunnel with a
     /// successful Initiate Multitransport Response (MS-RDPBCGR 2.2.15.2).
     ///
@@ -1720,6 +1733,7 @@ impl RdpServer {
             udp_tunnel_tx: None,
             udp_autodetect_tx: None,
             tunnel_backlog: Vec::new(),
+            soft_sync_requested_at: None,
             multitransport_confirmed: false,
             multitransport_request_id: None,
             pending_soft_sync: None,
@@ -3048,6 +3062,7 @@ impl RdpServer {
             .request_reliable_udp(ids.clone())
             .map_err_kind("request reliable udp", ServerErrorKind::Pdu)?;
         self.udp_tunnel_tx = Some(to_tunnel);
+        self.soft_sync_requested_at = Some(Instant::now());
         info!(channels = ?ids, "Sending DVC Soft-Sync request (TCP→UDP migration)");
         self.write_dvc_messages(vec![request], writer).await
     }
@@ -3095,20 +3110,26 @@ impl RdpServer {
     ) -> ServerResult<()> {
         let (tunneled, direct) = self.route_dvc_messages(messages)?;
         if !direct.is_empty() {
-            let channel_id = self
-                .get_channel_id_by_type::<dvc::DrdynvcServer>()
-                .ok_or_else(|| ServerError::channel("DRDYNVC channel not found"))?;
-            let data =
-                server_encode_svc_messages(direct, channel_id, SERVER_CHANNEL_ID).map_err(ServerError::encode)?;
-            writer
-                .write_all(&data)
-                .await
-                .map_err(|e| ServerError::io("write dvc messages", e))?;
+            self.write_dvc_direct(direct, writer).await?;
         }
         if !tunneled.is_empty() {
             self.tunnel_backlog.extend(tunneled);
         }
-        self.flush_tunnel_backlog().await
+        self.flush_tunnel_backlog(writer).await
+    }
+
+    /// Frame `messages` onto the TCP drdynvc static channel.
+    async fn write_dvc_direct(&mut self, messages: Vec<SvcMessage>, writer: &mut impl FramedWrite) -> ServerResult<()> {
+        let channel_id = self
+            .get_channel_id_by_type::<dvc::DrdynvcServer>()
+            .ok_or_else(|| ServerError::channel("DRDYNVC channel not found"))?;
+        let data =
+            server_encode_svc_messages(messages, channel_id, SERVER_CHANNEL_ID).map_err(ServerError::encode)?;
+        writer
+            .write_all(&data)
+            .await
+            .map_err(|e| ServerError::io("write dvc messages", e))?;
+        Ok(())
     }
 
     /// Send the held-back tunnel data once the client has answered the
@@ -3121,23 +3142,58 @@ impl RdpServer {
     /// before it has processed the request. The session then ends within
     /// seconds. Held data goes out in its original order, ahead of anything
     /// written after the response.
-    async fn flush_tunnel_backlog(&mut self) -> ServerResult<()> {
+    ///
+    /// The wait is bounded. MS-RDPEDYC 3.2.5.3.1: "If the client DVC manager
+    /// does not send a Soft-Sync Response PDU, then all dynamic virtual
+    /// channel data MUST be sent over the DRDYNVC static virtual channel" —
+    /// the response is a SHOULD, not a MUST, and a silent client used to
+    /// leave this backlog hanging forever: nothing on the tunnel, nothing on
+    /// TCP, a frozen session. Past [`SOFT_SYNC_TIMEOUT`] the channels go
+    /// back to TCP and the held data is sent there, framed.
+    async fn flush_tunnel_backlog(&mut self, writer: &mut impl FramedWrite) -> ServerResult<()> {
         if self.tunnel_backlog.is_empty() {
             return Ok(());
         }
         let answered = self
             .get_svc_processor::<dvc::DrdynvcServer>()
             .is_some_and(|drdynvc| drdynvc.soft_sync_response_received());
-        if !answered {
+        if answered {
+            let held = core::mem::take(&mut self.tunnel_backlog);
+            self.soft_sync_requested_at = None;
+            let encoded = held
+                .iter()
+                .map(SvcMessage::encode_unframed_pdu)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(ServerError::encode)?;
+            return self.send_to_tunnel(encoded).await;
+        }
+        if !self
+            .soft_sync_requested_at
+            .is_some_and(|at| at.elapsed() >= SOFT_SYNC_TIMEOUT)
+        {
             return Ok(());
         }
+
+        warn!(
+            timeout_secs = SOFT_SYNC_TIMEOUT.as_secs(),
+            held = self.tunnel_backlog.len(),
+            "no Soft-Sync Response from the client — moving dynamic channels back to TCP (MS-RDPEDYC 3.2.5.3.1)"
+        );
+        if let Some(drdynvc) = self.get_svc_processor::<dvc::DrdynvcServer>() {
+            drdynvc.abandon_soft_sync();
+        }
+        self.udp_tunnel_tx = None;
+        self.pending_soft_sync = None;
+        self.soft_sync_requested_at = None;
         let held = core::mem::take(&mut self.tunnel_backlog);
-        self.send_to_tunnel(held).await
+        self.write_dvc_direct(held, writer).await
     }
 
-    /// Split DVC messages into those for the tunnel, encoded unframed, and
-    /// those for the TCP drdynvc channel.
-    fn route_dvc_messages(&mut self, messages: Vec<SvcMessage>) -> ServerResult<(Vec<Vec<u8>>, Vec<SvcMessage>)> {
+    /// Split DVC messages into those for the tunnel and those for the TCP
+    /// drdynvc channel. The unframed encoding decides the route; the message
+    /// itself is kept so a Soft-Sync that is never answered can still send
+    /// it over TCP, framed.
+    fn route_dvc_messages(&mut self, messages: Vec<SvcMessage>) -> ServerResult<(Vec<SvcMessage>, Vec<SvcMessage>)> {
         let Some(drdynvc) = self.get_svc_processor::<dvc::DrdynvcServer>() else {
             return Ok((Vec::new(), messages));
         };
@@ -3149,7 +3205,7 @@ impl RdpServer {
         for message in messages {
             let unframed = message.encode_unframed_pdu().map_err(ServerError::encode)?;
             if drdynvc.outgoing_tunnel(&unframed).is_some() {
-                tunneled.push(unframed);
+                tunneled.push(message);
             } else {
                 direct.push(message);
             }
@@ -4845,7 +4901,7 @@ impl RdpServer {
                         self.write_dvc_messages(response_pdus, writer).await?;
                         // The PDU may have been the Soft-Sync Response that
                         // releases the held-back tunnel data.
-                        self.flush_tunnel_backlog().await?;
+                        self.flush_tunnel_backlog(writer).await?;
                         // A channel the client just confirmed may be the one
                         // a waiting Soft-Sync needs.
                         self.resume_soft_sync(writer).await?;
@@ -6849,7 +6905,7 @@ mod soft_sync_tests {
         ])))
         .expect("encode");
         drdynvc(&mut server).process(&response).expect("Soft-Sync Response");
-        server.flush_tunnel_backlog().await.expect("flushed");
+        server.flush_tunnel_backlog(&mut writer).await.expect("flushed");
         let mut frames = Vec::new();
         while let Ok(frame) = tunnel.try_recv() {
             frames.push(frame);
@@ -6861,6 +6917,59 @@ mod soft_sync_tests {
                 .all(|frame| drdynvc(&mut server).outgoing_tunnel(frame).is_some())
         );
     }
+
+    /// MS-RDPEDYC 3.2.5.3.1: "If the client DVC manager does not send a
+    /// Soft-Sync Response PDU, then all dynamic virtual channel data MUST be
+    /// sent over the DRDYNVC static virtual channel."
+    ///
+    /// Regression: a silent client left the moved channels suspended forever
+    /// — nothing on the tunnel (no response), nothing on TCP (flushed at
+    /// request time). A frozen session with no diagnostic.
+    #[tokio::test]
+    async fn a_soft_sync_that_is_never_answered_goes_back_to_tcp() {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut server = server();
+        let moved = open_channel(&mut server);
+        let (to_tunnel, mut tunnel) = mpsc::channel(16);
+        let (mut client, server_side) = tokio::io::duplex(64 * 1024);
+        let mut writer = TokioFramed::new(server_side);
+
+        server
+            .soft_sync(to_tunnel, &mut writer)
+            .await
+            .expect("Soft-Sync Request");
+        // Drain the Soft-Sync Request itself off the TCP side.
+        let mut scratch = vec![0u8; 4096];
+        let _ = client.read(&mut scratch).await.expect("request on TCP");
+
+        server
+            .write_dvc_messages(data(moved), &mut writer)
+            .await
+            .expect("written");
+        assert!(tunnel.try_recv().is_err(), "held while the response may still come");
+        assert_eq!(server.tunnel_backlog.len(), 2);
+
+        // Age the request past the horizon; the next flush moves everything
+        // back to TCP.
+        server.soft_sync_requested_at = Some(Instant::now() - SOFT_SYNC_TIMEOUT - Duration::from_secs(1));
+        server
+            .write_dvc_messages(Vec::new(), &mut writer)
+            .await
+            .expect("flushed");
+        assert!(server.tunnel_backlog.is_empty(), "the held data was sent");
+        assert!(tunnel.try_recv().is_err(), "nothing enters an unconfirmed tunnel");
+        assert!(
+            !drdynvc(&mut server).tunnels_channels(),
+            "the channels are back on TCP — a later request may try again"
+        );
+        assert!(server.udp_tunnel_tx.is_none(), "the unconfirmed tunnel is retired");
+
+        let mut written = vec![0u8; 4096];
+        let n = client.read(&mut written).await.expect("held data on TCP");
+        assert!(n > 0, "the held frames reached the static channel, framed");
+    }
+
     /// MS-RDPEDYC 3.1.5.3: a Soft-Sync moves the channels open at the time,
     /// once. It waits until the client has answered every Create Request, so
     /// that all channels of the connection move.
