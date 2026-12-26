@@ -41,7 +41,7 @@ Trzy równoległe przeglądy (UDP/multitransport vs MS-RDPEUDP/RDPEDYC/RDPEDMT/R
 | 21 | MS-RDPEGFX 3.1.5.1 | Łączone GFX PDU w jednej wiadomości DVC gubione (pduLength bez pętli). | ⚪ otwarte (niskie) |
 | 22 | MS-RDPEDYC 3.3.3.1 | Brak timera 10 s na Capabilities Response — kanały Pending wiszą. | ⚪ otwarte (niskie) |
 | 23 | MS-RDPEUDP 3.1.1.3 | Brak odrzucania datagramów > MTU. | ⚪ otwarte (niskie) |
-| 24 | MS-RDPEUDP 3.1.5.1.1 | Brak fallbacku do v1/v2 przy złym cookieHash (świadomy omit — brak transferu v1/v2). | ⚫ do udokumentowania |
+| 24 | MS-RDPEUDP 3.1.5.1.1 | Brak fallbacku do v1/v2 przy złym cookieHash. Spec: „If the hash is not valid, the connection MUST reset the RDP-UDP protocol version to RDPUDP_PROTOCOL_VERSION_2 (0x0002)" — serwer odmawia zamiast resetować wersję, bo nie implementuje transferu v1/v2 (fazy danych 3.1.5.3); bezpieczniejsze odstępstwo, ale pozostaje niezgodnością z MUST. | ⚫ świadomy omit — do udokumentowania |
 | 25 | QoE | Pola `_us` trzymają ms (tylko nazewnictwo/komentarze). | ⚪ otwarte (niskie) |
 | 26 | sesje | Rekordy pisane nieatomowo; lock/unlock poza AccountLock. | ⚪ otwarte (średnie) |
 | 27 | gfx | Kształt kursora gubiony, gdy poll bez ramki (kontrakt poll_and_cursor). | ⚪ otwarte (średnie) |
@@ -50,6 +50,22 @@ Trzy równoległe przeglądy (UDP/multitransport vs MS-RDPEUDP/RDPEDYC/RDPEDMT/R
 | 30 | supervisor | Usunięcie listenera przesuwa indeksy `live` (dispatch po indeksie). | ⚪ otwarte (niskie) |
 | 31 | udp_dispatch | Trwały błąd `recv_from` → busy-loop. | ⚪ otwarte (niskie) |
 | 32 | backends | Błąd zapisu rekordu po starcie pulpitu = sierota na zajętym numerze; spawn_keeper: porażka stdin bez kill, wait bez timeoutu. | ⚪ otwarte (niskie) |
+
+### Weryfikacja niezależna Rundy 4 (znawcy, 2026-12-26) → a317cf1
+
+Dwa niezależne przeglądy (spec-vs-naprawy z próbą obalenia; adversarialny review diffów) zweryfikowały 17 pozycji 🛠: 16 zgodnych, **2 naprawy wadliwe** — obie poprawione w `a317cf1`:
+
+| Pozycja | Defekt naprawy | Korekta |
+|---|---|---|
+| #6 (MS-RDPEUDP handshake) | Gate v2 „tylko pakiet z ACK kończy handshake" odrzucał realny pakiet mstsc (capture w repo: DATA\|AOA\|DELAYACKINFO, bez ACK) — regresja E_ABORT z b71858a; dodatkowo podwójny `decode_with_prefix` (in-place swap 0↔7) psuł parsowanie każdego pakietu v2. | 🛠 a317cf1: gate v2 wycofany; zostaje tylko check v1 (snSourceAck == nasz ISN). Diagnoza „Established na dowolnym ACK" była realna tylko dla v1. |
+| #12 (MS-RDPBCGR 3.3.5.14) | Fix RTT był no-op: krok SendRttRequest jest bez wejścia, driver dawał `received_at=None`, znacznik zostawał z Client Info (z czasem PAM). | 🛠 a317cf1: ironrdp-async dostarcza czas w kroku bez wejścia (driver ma zegar, sans-I/O zostaje bez zegara). |
+| #2 (watchdog) | `expire_older_than` tylko przy carrierze — sieroty partials wyciekały sloty i zamrażały obraz bez tripu; watchhog potępiał wolno ackujących klientów (repaint+IDR co 5 s); spóźnione acki retirowanych ramek = fałszywe WARN „protocol violation"; `forget_frames` trzymał stary odczyt queueDepth (blokada do 1 s po reszie). | 🛠 a317cf1: `expire_if_window_full` w każdym kroku; trip wymaga braku acków od wysyłki carriera (`last_ack_at`); retirowane id logowane na debug; queueDepth czyszczony przy reszie. |
+| #13/#15 (sesje) | `forget()` po allocate mógł skasować rekord ŻYWEJ zaadoptowanej sesji GNOME innego użytkownika (veto alokatora tylko X11). | 🛠 a317cf1: `create()` odmawia loginu zamiast kasować rekord żywego pulpitu. |
+| #16 (DAMAGE) | `damage_tried` czynił przejściową porażkę trwałą dla sesji. | 🛠 a317cf1: retry co 5 s, warn tylko przy pierwszej porażce. |
+| #10 (ResetGraphics) | Walidacja ≤32766 tylko w `resize()`; auto-ResetGraphics przy pierwszej powierzchni bez walidacji. | 🛠 a317cf1: ta sama odmowa w obu ścieżkach. |
+| ironrdp-dvc | Usunięty import `CreationStatus` zbił moduł testowy (lib `test=false` maskowało to w CI). | 🛠 a317cf1: import przywrócony; 17 testów przechodzi pod `--lib`. |
+
+Pozostałe uwagi znawców (nierozwiązane, do kolejnej rundy): `KeptButUnresponsive` bez limitu czasu przy trwale zawieszonym pulpicie z żywym keeperem; fd 4/5 (locki) dziedziczone przez dzieci sesji (`keeper::spawn_child` bez close-range) — fałszuje `keeper_is_gone` po SIGKILL keepera.
 
 ## Runda 3 (2026-12-26) — delta review
 
