@@ -542,6 +542,11 @@ pub struct FrameTracker {
     total_sent: u64,
     /// Total frames acknowledged
     total_acked: u64,
+    /// Highest frame id the client has confirmed. Acks are cumulative
+    /// (MS-RDPEGFX: acknowledging frame N presents every frame up to N), so
+    /// this is a watermark, not a count — consumers compare a frame they
+    /// shipped against it to learn whether the client actually rendered it.
+    max_acked_frame_id: Option<u32>,
     /// Tracks last-emitted backpressure state for edge-triggered transition
     /// logging. Without this, callers either log nothing (and the failure is
     /// invisible) or log every call (and the log floods at 30+/sec). Edge
@@ -575,6 +580,7 @@ impl FrameTracker {
             max_in_flight: DEFAULT_MAX_FRAMES_IN_FLIGHT,
             total_sent: 0,
             total_acked: 0,
+            max_acked_frame_id: None,
             last_backpressure_state: false,
             last_ack_suspended_state: false,
             untracked_before: None,
@@ -682,6 +688,11 @@ impl FrameTracker {
             self.ack_suspended = true;
             self.client_queue_depth = 0;
             self.untracked_before = None;
+            // Suspension confirms everything already sent: the client told
+            // us to stop waiting on frames, not that it lost them.
+            if self.total_sent > 0 {
+                self.max_acked_frame_id = Some(self.next_frame_id.wrapping_sub(1));
+            }
         } else {
             if self.ack_suspended {
                 // Resumed. Everything sent until now went untracked.
@@ -695,6 +706,10 @@ impl FrameTracker {
         if info.is_some() {
             self.total_acked += 1;
             self.untracked_before = None;
+            self.max_acked_frame_id = Some(match self.max_acked_frame_id {
+                Some(current) if current > frame_id => current,
+                _ => frame_id,
+            });
         }
         // Edge-trigger after remove so an ack that releases backpressure logs.
         self.emit_state_transitions();
@@ -790,6 +805,28 @@ impl FrameTracker {
         self.total_acked
     }
 
+    /// Highest frame id the client has confirmed, if any.
+    pub fn max_acked_frame_id(&self) -> Option<u32> {
+        self.max_acked_frame_id
+    }
+
+    /// Whether the client has suspended acknowledgments
+    /// (queue_depth 0xFFFFFFFF, MS-RDPEGFX 2.2.4.3).
+    pub fn acks_suspended(&self) -> bool {
+        self.ack_suspended
+    }
+
+    /// Age of the oldest frame still awaiting an acknowledgment — the
+    /// watchdog signal for "the client stopped confirming frames". `None`
+    /// when every sent frame has been acked (or acks are suspended, where
+    /// nothing is tracked by design).
+    pub fn oldest_unacked_age(&self) -> Option<Duration> {
+        self.unacknowledged
+            .values()
+            .map(|info| info.sent_at.elapsed())
+            .max()
+    }
+
     /// Clear all tracking state
     pub fn clear(&mut self) {
         self.unacknowledged.clear();
@@ -797,6 +834,7 @@ impl FrameTracker {
         self.client_queue_depth_at = None;
         self.ack_suspended = false;
         self.untracked_before = None;
+        self.max_acked_frame_id = None;
     }
 }
 
@@ -1495,6 +1533,22 @@ impl GraphicsPipelineServer {
     #[must_use]
     pub fn should_backpressure(&self) -> bool {
         self.frames.should_backpressure()
+    }
+
+    /// Delivery accounting for the display layer: whether the client
+    /// acknowledges frames, the highest id it confirmed, and how long the
+    /// oldest unacknowledged frame has been sitting. A frame sent is not a
+    /// frame rendered — see `linrdp::gfx_display`'s debt reconciliation.
+    pub fn frames_acks_suspended(&self) -> bool {
+        self.frames.acks_suspended()
+    }
+
+    pub fn frames_max_acked_id(&self) -> Option<u32> {
+        self.frames.max_acked_frame_id()
+    }
+
+    pub fn frames_oldest_unacked_age(&self) -> Option<std::time::Duration> {
+        self.frames.oldest_unacked_age()
     }
 
     /// Get the number of frames currently in flight (awaiting ACK)
@@ -2743,6 +2797,63 @@ mod queue_depth_tests {
 
         tracker.unacknowledged.clear();
         assert!(!tracker.should_backpressure(), "nothing in flight: the next frame probes");
+    }
+
+    /// The ack watermark is what lets the display layer retire lossless debt
+    /// on CONFIRMED delivery instead of on offer: a frame the client dropped
+    /// must keep the debt open, a frame it acknowledged must settle it.
+    #[test]
+    fn the_ack_watermark_tracks_the_highest_confirmed_frame() {
+        let mut tracker = FrameTracker::new();
+        assert_eq!(tracker.max_acked_frame_id(), None, "nothing confirmed yet");
+
+        let first = tracker.begin_frame(T0);
+        let second = tracker.begin_frame(T0);
+        assert_eq!(tracker.max_acked_frame_id(), None, "sent is not confirmed");
+
+        tracker.acknowledge(second, 0);
+        assert_eq!(tracker.max_acked_frame_id(), Some(second));
+
+        tracker.acknowledge(first, 0);
+        assert_eq!(
+            tracker.max_acked_frame_id(),
+            Some(second),
+            "an out-of-order ack must not lower the watermark"
+        );
+    }
+
+    /// MS-RDPEGFX 3.2.5.13: suspension confirms everything already sent —
+    /// the client told us to stop waiting, not that it lost frames.
+    #[test]
+    fn suspending_acks_confirms_everything_sent_so_far() {
+        let mut tracker = FrameTracker::new();
+        tracker.begin_frame(T0);
+        let second = tracker.begin_frame(T0);
+        tracker.acknowledge(
+            second,
+            super::SUSPEND_FRAME_ACK_QUEUE_DEPTH,
+        );
+        assert!(tracker.acks_suspended());
+        assert_eq!(
+            tracker.max_acked_frame_id(),
+            Some(second),
+            "the last allocated frame counts as presented"
+        );
+        assert!(tracker.oldest_unacked_age().is_none(), "nothing is tracked while suspended");
+    }
+
+    /// A new client (or ResetGraphics) starts from a blank ledger: stale
+    /// watermarks from the previous connection must not settle anything.
+    #[test]
+    fn clearing_the_tracker_resets_the_watermark() {
+        let mut tracker = FrameTracker::new();
+        let frame = tracker.begin_frame(T0);
+        tracker.acknowledge(frame, 0);
+        assert!(tracker.max_acked_frame_id().is_some());
+
+        tracker.clear();
+        assert_eq!(tracker.max_acked_frame_id(), None);
+        assert!(!tracker.acks_suspended());
     }
 
     /// A client that suspended acknowledgements reports no depth at all —

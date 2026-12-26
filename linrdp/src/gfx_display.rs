@@ -292,10 +292,11 @@ enum DebtCause {
     H264SendFailed,
     ClientRefresh,
     FoldedDamage,
+    AckStale,
 }
 
 impl DebtCause {
-    const COUNT: usize = 12;
+    const COUNT: usize = 13;
 
     fn idx(self) -> usize {
         match self {
@@ -311,6 +312,7 @@ impl DebtCause {
             Self::H264SendFailed => 9,
             Self::ClientRefresh => 10,
             Self::FoldedDamage => 11,
+            Self::AckStale => 12,
         }
     }
 
@@ -327,10 +329,28 @@ impl DebtCause {
         "h264_send_failed",
         "client_refresh",
         "folded_damage",
+        "ack_stale",
     ];
 }
 
+/// What the frame currently carrying the debt to the wire painted: the whole
+/// screen (an H.264 frame's regionRects always span it) or one lossless
+/// ClearCodec band. `None` means no carrier is outstanding — the debt either
+/// has not been re-sent yet or the client does not acknowledge frames.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DebtCover {
+    WholeScreen,
+    Region((u16, u16, u16, u16)),
+}
+
 const MOTION_LINGER: Duration = Duration::from_millis(250);
+
+/// How long a frame may sit unacknowledged while it carries the lossless
+/// debt before the watchdog stops trusting the client's delivery and
+/// repaints everything from a clean IDR. Past this, "sent" no longer means
+/// "rendered" with any confidence: the client discarded the frame, stalled
+/// its decoder, or the connection silently died.
+const ACK_STALE_AFTER: Duration = Duration::from_secs(5);
 
 /// Cursor shape poll interval (XFixes GetCursorImage). Shape changes are
 /// rare; position is not tracked at all (clients draw their own pointer).
@@ -538,6 +558,8 @@ impl RdpServerDisplay for EgfxDisplay {
             last_h264: Instant::now() - H264_MIN_INTERVAL,
             pending_full: true,
             debt_rect: None,
+            debt_sent_frame: None,
+            debt_sent_covers: None,
             refresh: Arc::clone(&self.refresh),
             legacy_refresh: None,
             in_motion: false,
@@ -631,6 +653,17 @@ struct EgfxUpdates {
     /// 4:2:0). Repaying only the region that actually went stale is the
     /// difference between a 1.07 MB full-screen repaint and a few KB.
     debt_rect: Option<(u16, u16, u16, u16)>,
+    /// The frame id currently carrying `debt_rect` to the wire, when the
+    /// client acknowledges frames. Sending is not delivering — a client may
+    /// discard queued frames or stall its decoder — so the debt survives
+    /// until the carrier's FrameAcknowledge arrives (or the stale-ack
+    /// watchdog gives up on it). `None` = nothing outstanding: either the
+    /// debt has not been re-sent yet or acks are suspended (offer semantics).
+    debt_sent_frame: Option<u32>,
+    /// What the outstanding carrier painted. `Some(None)` = the whole screen
+    /// (an H.264 frame); `Some(Some(rect))` = one lossless band. Only
+    /// meaningful while `debt_sent_frame` is `Some`.
+    debt_sent_covers: Option<Option<DebtCover>>,
     /// Areas the client asked to have redrawn, filled by
     /// [`EgfxDisplay::request_refresh`].
     refresh: Arc<RefreshRequests>,
@@ -1257,6 +1290,10 @@ impl EgfxUpdates {
                 enc.force_intra();
             }
             self.owe_everything(DebtCause::Generation);
+            // A fresh client (or ResetGraphics) cleared the frame tracker:
+            // ids from the old ledger must never settle anything here.
+            self.debt_sent_frame = None;
+            self.debt_sent_covers = None;
         }
 
         // mstsc re-advertises capabilities right after connecting (decoder
@@ -1290,6 +1327,8 @@ impl EgfxUpdates {
                 }
                 self.ensure_surface(handle, grab.width, grab.height);
                 self.owe_everything(DebtCause::SurfaceVanished);
+                self.debt_sent_frame = None;
+                self.debt_sent_covers = None;
                 self.caps_reset_until = Instant::now() + CAPS_SETTLE;
                 // Frames pushed during the client's reset are what trip
                 // mstsc into "protocol error 0xD06" and an RST (observed: a
@@ -1297,6 +1336,11 @@ impl EgfxUpdates {
                 return;
             }
         }
+
+        // Delivery reconciliation first: a debt whose carrier the client has
+        // since acknowledged is paid, and one it silently dropped trips the
+        // stale-ack watchdog. Every path below reads this state.
+        self.reconcile_debt_with_acks(handle);
 
         // Backpressure (MS-RDPEGFX 2.2.4.3): the client is behind — skip the
         // frame entirely. Its pixels are consumed from the damage tracker, so
@@ -1356,8 +1400,10 @@ impl EgfxUpdates {
         let Some(damage) = damage else {
             // Nothing changed — unless a full frame is still owed (e.g. a
             // motion frame was skipped and the screen went static right
-            // after), in which case paint everything now.
-            if self.pending_full {
+            // after), in which case paint everything now. While an
+            // unacknowledged carrier holds the debt, there is nothing to
+            // do but wait: the ack releases it (or the watchdog repaints).
+            if self.pending_full && self.debt_sent_frame.is_none() {
                 let (x, y, w, h) = self.debt_region(width, height);
                 self.repay_debt(handle, data, width, height, x, y, w, h).await;
             }
@@ -1373,6 +1419,13 @@ impl EgfxUpdates {
             // This grab's changes are consumed from the damage tracker: fold
             // them into the debt, or those outside the owed region are lost.
             self.owe_region(damage.0, damage.1, damage.2, damage.3, DebtCause::FoldedDamage);
+            // While an unacknowledged carrier holds the debt, folding is all
+            // we do — re-sending the same region on top of a frame the
+            // client may discard would only queue identical bytes. The ack
+            // (or the watchdog) releases the next band.
+            if self.debt_sent_frame.is_some() {
+                return;
+            }
             let (x, y, w, h) = self.debt_region(width, height);
             self.repay_debt(handle, data, width, height, x, y, w, h).await;
             return;
@@ -1427,7 +1480,7 @@ impl EgfxUpdates {
             // the linger-exit repaint) delivers these pixels consistently.
             self.owe_region(dx, dy, dw, dh, DebtCause::MotionPartial);
         } else {
-            let _delivered = self.send_clear(handle, data, width, height, dx, dy, dw, dh).await;
+            let _sent_frame = self.send_clear(handle, data, width, height, dx, dy, dw, dh).await;
         }
     }
 
@@ -1452,6 +1505,78 @@ impl EgfxUpdates {
         self.stat_debt[cause.idx()] += 1;
         self.pending_full = true;
         self.debt_rect = None;
+    }
+
+    /// Retire the lossless debt when the client CONFIRMS the frame that
+    /// carried it, and trip the stale-ack watchdog when confirmation stops
+    /// arriving.
+    ///
+    /// Sending a frame is not delivering it. A client may discard queued
+    /// frames (the ack's `queueDepth` exists precisely because its decode
+    /// queue has a limit), lose one view of an AVC444v2 pair, or stall its
+    /// decoder. A debt cleared on offer never comes back, so those pixels
+    /// stay wrong until something incidental repaints them — the "the app
+    /// changed but part of the window never refreshed" ghost. Here the debt
+    /// is paid only on the carrier's FrameAcknowledge, or forcefully (full
+    /// repaint + IDR) when the client stops confirming altogether.
+    fn reconcile_debt_with_acks(&mut self, handle: &GfxHandle) {
+        if !self.pending_full {
+            self.debt_sent_frame = None;
+            self.debt_sent_covers = None;
+            return;
+        }
+        let Some(sent) = self.debt_sent_frame else {
+            return; // no carrier outstanding — the next grab sends one
+        };
+        let server = handle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if server.frames_acks_suspended() {
+            // MS-RDPEGFX 3.2.5.13: a suspended client confirms nothing
+            // further, so the carrier will never be acknowledged. Fall back
+            // to offer semantics; the bounded GOP is what bounds any real
+            // loss in this mode.
+            drop(server);
+            self.debt_sent_frame = None;
+            self.debt_sent_covers = None;
+            return;
+        }
+        let acked = server.frames_max_acked_id();
+        let oldest_unacked = server.frames_oldest_unacked_age();
+        drop(server);
+
+        if acked.is_some_and(|id| id >= sent) {
+            // The carrier (and, by the ack's cumulative ordering, everything
+            // before it) is presented. A whole-screen carrier settles any
+            // debt; a region carrier settles it exactly when nothing has
+            // been folded in on top — a grown union goes out with the next
+            // grab as a fresh carrier.
+            let settled = match self.debt_sent_covers {
+                None | Some(None) | Some(Some(DebtCover::WholeScreen)) => true,
+                Some(Some(DebtCover::Region(rect))) => self.debt_rect == Some(rect),
+            };
+            self.debt_sent_frame = None;
+            self.debt_sent_covers = None;
+            if settled {
+                self.pending_full = false;
+                self.debt_rect = None;
+            }
+            return;
+        }
+
+        // Still outstanding: if the carrier has sat unacknowledged too long,
+        // treat it as lost — repaint everything losslessly from a clean IDR.
+        if oldest_unacked.is_some_and(|age| age >= ACK_STALE_AFTER) {
+            tracing::warn!(
+                sent,
+                stale_for_secs = ACK_STALE_AFTER.as_secs(),
+                "EGFX: debt frame unacknowledged too long — treating it as lost (full repaint + IDR)"
+            );
+            self.owe_everything(DebtCause::AckStale);
+            if let Some(Encoders { h264: Some(enc), .. }) = self.encoders.as_mut() {
+                enc.force_intra();
+            }
+            self.debt_sent_frame = None;
+            self.debt_sent_covers = None;
+        }
     }
 
     /// The region to repaint for the outstanding debt, clamped to the frame.
@@ -1554,14 +1679,42 @@ impl EgfxUpdates {
         if w == 0 || h == 0 {
             self.pending_full = false;
             self.debt_rect = None;
+            self.debt_sent_frame = None;
+            self.debt_sent_covers = None;
             return;
         }
         let (band, remainder) = split_debt_band((x, y, w, h), self.lossless_budget_px(handle));
         let (bx, by, bw, bh) = band;
-        if self.send_clear(handle, data, frame_w, frame_h, bx, by, bw, bh).await {
+        let Some(frame_id) = self
+            .send_clear(handle, data, frame_w, frame_h, bx, by, bw, bh)
+            .await
+        else {
+            // Nothing went out; the debt stays exactly as it was.
+            return;
+        };
+        // A frame carrying `band` is on the wire. Whether the debt is paid
+        // now or on the carrier's ack depends on whether the client
+        // acknowledges frames at all.
+        let suspended = handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .frames_acks_suspended();
+        if suspended {
+            // No ack will ever come: offer settles, and the bounded GOP is
+            // what bounds any client-side loss in this mode.
             let (pending, rect) = settle_debt(remainder);
             self.pending_full = pending;
             self.debt_rect = rect;
+            self.debt_sent_frame = None;
+            self.debt_sent_covers = None;
+        } else {
+            // Keep the debt open until the carrier's FrameAcknowledge; a
+            // band that covered only part of the owed region leaves the
+            // remainder owed, and the ack releases exactly the next band.
+            self.debt_sent_frame = Some(frame_id);
+            self.debt_sent_covers = Some(Some(DebtCover::Region(band)));
+            self.debt_rect = remainder.or(Some((x, y, w, h)));
+            self.pending_full = true;
         }
     }
 
@@ -1765,6 +1918,12 @@ impl EgfxUpdates {
 
     /// Lossless ClearCodec rectangle for small damage (or the full surface,
     /// used for first paint / recovery).
+    ///
+    /// Returns the EGFX frame id when the frame was offered to the client
+    /// (`None` on every path that put nothing on the wire: no surface, no
+    /// encoders, a failed join, a backpressure rejection). The id is what
+    /// lets the caller hold its debt until the client's FrameAcknowledge
+    /// proves the pixels actually rendered.
     async fn send_clear(
         &mut self,
         handle: &GfxHandle,
@@ -1775,9 +1934,9 @@ impl EgfxUpdates {
         y: u16,
         w: u16,
         h: u16,
-    ) -> bool {
-        let Some(surface) = self.surface else { return false };
-        let Some(mut encoders) = self.take_encoders() else { return false };
+    ) -> Option<u32> {
+        let Some(surface) = self.surface else { return None };
+        let Some(mut encoders) = self.take_encoders() else { return None };
         let ts = self.timestamp_ms();
         // MS-RDPEGFX 2.2.4.1: seqNumber is a SESSION counter — "the value of
         // the seqNumber field MUST be equal to the value of the seqNumber
@@ -1812,7 +1971,7 @@ impl EgfxUpdates {
         let Ok((encoders, stream)) = joined else {
             // Join failure: the encoders were lost with the task — rebuilt
             // on the next take_encoders() call.
-            return false;
+            return None;
         };
         self.encoders = Some(encoders);
         // Learn this content's real compression ratio before the next band is
@@ -1875,7 +2034,7 @@ impl EgfxUpdates {
             self.backpressure_events += 1;
         }
         self.record_drained(self.session.drain_and_send(handle));
-        delivered
+        sent
     }
 
     /// Full-frame H.264 encode for motion.
@@ -2004,6 +2163,11 @@ impl EgfxUpdates {
             tracing::error!("H.264 encode task failed to join — motion frame dropped");
             return false;
         };
+        // An AVC444v2 frame that ships with LUMA only (the LC=1 fallback,
+        // decided below) skips a frame of the shared decoder stream: the two
+        // views' reference chains diverge and the client can wait forever
+        // for the chroma view that completes it.
+        let luma_only = avc444v2 && chroma_bs.as_ref().is_none_or(|bs| bs.is_empty());
         self.encoders = Some(encoders);
 
         let Some(luma_bitstream) = luma_bs else {
@@ -2067,6 +2231,15 @@ impl EgfxUpdates {
         };
         drop(server);
 
+        // Force a clean IDR after a LUMA-only send so the next motion frame
+        // rebuilds both substreams from scratch (a washed-out or half-updated
+        // region that never heals otherwise).
+        if luma_only && sent.is_some() {
+            if let Some(Encoders { h264: Some(enc), .. }) = self.encoders.as_mut() {
+                enc.force_intra();
+            }
+        }
+
         // On offer, not on delivery — see the note in `send_clear`.
         self.producer_frames += 1;
         let delivered = sent.is_some();
@@ -2075,8 +2248,24 @@ impl EgfxUpdates {
             self.motion_frames += 1;
             self.last_sent += 1;
             self.last_h264 = Instant::now();
-            self.pending_full = false;
-            self.debt_rect = None;
+            // The H.264 regionRects always span the whole surface, so this
+            // frame repaints every owed pixel — but only once the client
+            // says so. Acknowledging clients hold the debt open until the
+            // carrier's FrameAcknowledge; a client that discards this frame
+            // must not have it silently booked as delivered.
+            let suspended = handle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .frames_acks_suspended();
+            if suspended {
+                self.pending_full = false;
+                self.debt_rect = None;
+                self.debt_sent_frame = None;
+                self.debt_sent_covers = None;
+            } else {
+                self.debt_sent_frame = sent;
+                self.debt_sent_covers = Some(None);
+            }
         } else {
             // A frame that never reached the wire breaks the P-frame
             // reference chain: the encoder counts it as history the client's
@@ -2161,11 +2350,18 @@ impl EgfxUpdates {
 
     fn stats_line(&mut self) {
         if self.stat_last.elapsed() >= Duration::from_secs(10) {
-            let in_flight = self
+            let (in_flight, acked, acks_suspended) = self
                 .generation
                 .as_ref()
-                .map(|g| g.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).frames_in_flight())
-                .unwrap_or(0);
+                .map(|g| {
+                    let server = g.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    (
+                        server.frames_in_flight(),
+                        server.frames_max_acked_id(),
+                        server.frames_acks_suspended(),
+                    )
+                })
+                .unwrap_or((0, None, false));
             let debt: String = DebtCause::NAMES
                 .iter()
                 .zip(self.stat_debt.iter())
@@ -2173,6 +2369,7 @@ impl EgfxUpdates {
                 .map(|(name, n)| format!("{name}={n}"))
                 .collect::<Vec<_>>()
                 .join(" ");
+            let debt_carrier = self.debt_sent_frame;
             tracing::info!(
                 frames = self.stat_frames,
                 h264 = self.stat_h264,
@@ -2180,6 +2377,9 @@ impl EgfxUpdates {
                 full_paints = self.stat_full_paints,
                 bytes = self.stat_bytes,
                 in_flight,
+                acked = ?acked,
+                acks_suspended,
+                debt_carrier,
                 damaged_grabs = self.stat_damaged_grabs,
                 motion_grabs = self.stat_motion_grabs,
                 tiles_peak_pct = self.stat_tiles_peak_pct,

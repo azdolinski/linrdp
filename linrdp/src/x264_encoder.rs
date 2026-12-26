@@ -37,20 +37,30 @@ impl X264Encoder {
             reason = "clamped to 1..=60"
         )]
         let fps_u = fps.round().clamp(1.0, 60.0) as u32;
+        // The GOP is the only guaranteed self-heal for decoder-side
+        // divergence: a client that discarded a frame, lost a chroma view or
+        // drifted off the reference chain stays wrong until the next IDR.
+        // The x264 default 250-frame GOP at the ~6.5 fps motion cadence made
+        // that "until the next IDR" up to ~38 s — experienced as a permanent
+        // ghost. Bound it to ~15 s of wall time at the current rate
+        // (tightening as the frame rate rises, never over ~4 s at 60).
+        let keyint = keyint_frames(fps_u);
+        // `keyint_frames` clamps to 1..=240, so this conversion is lossless.
+        let keyint = i32::try_from(keyint).unwrap_or(240);
         let enc = Setup::preset(Preset::Superfast, Tune::None, false, true)
             .fps(fps_u, 1)
             // ABR at the adaptive bitrate target; VBV bounds bursts.
             .bitrate(kbps)
             .vbv(kbps * 2, kbps * 4)
-            // Normal GOP: IDR every ~250 frames, P-frames in between.
+            // Normal GOP: IDR every `keyint` frames, P-frames in between.
             // With the per-substream encoders each stream restarts cleanly
             // from its own IDR, and P-frames keep the busy-desktop bitrate
             // inside mstsc's software decode budget (all-intra pushed
             // 27 full SPS+PPS+IDR stream restarts per second at ~36 Mbps).
             // Static content P-frames are skip-coded — near-zero bits, no
             // pump on unchanged regions.
-            .max_keyframe_interval(250)
-            .min_keyframe_interval(250)
+            .max_keyframe_interval(keyint)
+            .min_keyframe_interval(keyint)
             // Two reference frames, and no scene-cut detection.
             //
             // Both exist for AVC444v2: MS-RDPEGFX 2.2.4.6 requires one
@@ -130,9 +140,34 @@ impl X264Encoder {
     }
 }
 
+/// Keyframe interval (frames) for the H.264 encoder.
+///
+/// The GOP is the only guaranteed self-heal for decoder-side divergence: a
+/// client that discarded a frame, lost a chroma view or drifted off the
+/// reference chain stays wrong until the next IDR. This bounds it to ~15 s
+/// of wall time at the encoder's rate-control frame rate, tightening as the
+/// rate rises (at most ~4 s at 60 fps).
+fn keyint_frames(fps_u: u32) -> u32 {
+    fps_u.saturating_mul(15).clamp(1, 240)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The GOP bounds how long decoder-side divergence stays visible; the
+    /// bound must be in WALL TIME, not just frames — a 250-frame GOP at the
+    /// ~6.5 fps motion cadence was ~38 s, which reads as a permanent ghost.
+    #[test]
+    fn keyint_is_bounded_in_wall_time() {
+        // Typical adaptive motion cadence: ~6.5 fps → ~15 s.
+        assert_eq!(keyint_frames(7), 105);
+        assert_eq!(keyint_frames(1), 15, "1 fps must not stretch to minutes");
+        // Higher rates tighten toward the ~4 s ceiling.
+        assert_eq!(keyint_frames(30), 240);
+        assert_eq!(keyint_frames(60), 240);
+        assert!(keyint_frames(16) <= 240);
+    }
 
     /// Annex-B NAL unit types in stream order (start-code prefixed).
     fn nal_types(stream: &[u8]) -> Vec<u8> {
