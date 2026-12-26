@@ -37,7 +37,7 @@ Trzy równoległe przeglądy (UDP/multitransport vs MS-RDPEUDP/RDPEDYC/RDPEDMT/R
 | 17 | worker | fd 4/5 bez CLOEXEC — dziedziczone przez dzieci. | 🛠 cec1b46 |
 | 18 | gnome-headless | `bridge_pid` nie zabijany na ścieżkach błędów. | 🛠 cec1b46 |
 | 19 | sesje | Zaadoptowana sesja X11 nie ma keepera: po wylogowaniu Xvfb żyje, rekord zostaje, reconnect = czarny ekran. Wymaga keepera adopcji (`--keeper --adopt`). | ⚪ otwarte (wysokie) |
-| 20 | MS-RDPEDYC 3.2.5.3.1 | Brak timeoutu na Soft-Sync Response: `tunnel_backlog` wisí bezterminowo; spec: dane MAJĄ iść po TCP. | ⚪ otwarte (średnie) |
+| 20 | MS-RDPEDYC 3.2.5.3.1 | Brak timeoutu na Soft-Sync Response: `tunnel_backlog` wisiał bezterminowo; spec: dane MUSZĄ iść po TCP. | 🛠 c2f390b: backlog trzyma wiadomości (nie bajty), po 10 s wraca na TCP; `abandon_soft_sync()` przywraca Idle |
 | 21 | MS-RDPEGFX 3.1.5.1 | Łączone GFX PDU w jednej wiadomości DVC gubione (pduLength bez pętli). | ⚪ otwarte (niskie) |
 | 22 | MS-RDPEDYC 3.3.3.1 | Brak timera 10 s na Capabilities Response — kanały Pending wiszą. | ⚪ otwarte (niskie) |
 | 23 | MS-RDPEUDP 3.1.1.3 | Brak odrzucania datagramów > MTU. | ⚪ otwarte (niskie) |
@@ -66,6 +66,16 @@ Dwa niezależne przeglądy (spec-vs-naprawy z próbą obalenia; adversarialny re
 | ironrdp-dvc | Usunięty import `CreationStatus` zbił moduł testowy (lib `test=false` maskowało to w CI). | 🛠 a317cf1: import przywrócony; 17 testów przechodzi pod `--lib`. |
 
 Pozostałe uwagi znawców (nierozwiązane, do kolejnej rundy): `KeptButUnresponsive` bez limitu czasu przy trwale zawieszonym pulpicie z żywym keeperem; fd 4/5 (locki) dziedziczone przez dzieci sesji (`keeper::spawn_child` bez close-range) — fałszuje `keeper_is_gone` po SIGKILL keepera.
+
+### Dokończenie rundy 4 (c2f390b)
+
+| Pozycja | Fix |
+|---|---|
+| #20 Soft-Sync timeout | 🛠 backlog trzyma oryginalne wiadomości (nie zakodowane bajty), więc po `SOFT_SYNC_TIMEOUT` (10 s) dane wracają na TCP sframingowane; `DrdynvcServer::abandon_soft_sync()` czyści trasy i wraca do Idle. Test: `a_soft_sync_that_is_never_answered_goes_back_to_tcp`. |
+| fd 4/5 w dzieciach | 🛠 `keeper::spawn_child` zamyka w dziecku wszystkie fd >2 przed execve (`/proc/self/fd`) — lock znów znaczy „żyje keeper". |
+| `KeptButUnresponsive` bez limitu | 🛠 marker plikowy `display-N.unresponsive` (mtime = pierwsza odmowa); po 120 s rekord jest porzucany i startuje świeża sesja; odpowiedzi pulpitu kasują marker. Test rozszerzony. |
+
+Otwarte pozostaje #19 (keeper adopcji) — wymaga osobnego projektu.
 
 ## Runda 3 (2026-12-26) — delta review
 
