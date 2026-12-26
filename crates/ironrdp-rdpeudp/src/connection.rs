@@ -697,22 +697,16 @@ impl RdpeudpConnection {
                     return Ok(());
                 }
                 // mstsc completes the handshake with its first v2-framed
-                // packet instead: an ACK carrying the start of the TLS
-                // ClientHello as data (MS-RDPEUDP 3.1.5.1.1 allows source
-                // packets appended to the ACK). Only a packet that ACKS our
-                // SYN+ACK may complete the handshake (3.1.5.2): a data-only
-                // packet in SynReceived is not a valid transition, and
-                // establishing on it created a receive window for a peer
-                // that never confirmed our sequence number.
-                {
-                    let (_prefix, packet_bytes) =
-                        decode_with_prefix(wire).map_err(RdpeudpError::prefix)?;
-                    let packet: V2Packet = decode(packet_bytes).map_err(RdpeudpError::decode)?;
-                    if packet.ack.is_none() && packet.ack_vector.is_none() {
-                        // A data-only packet cannot complete the handshake.
-                        return Ok(());
-                    }
-                }
+                // packet instead: per the repo's own capture
+                // (tests/mstsc_decode.rs, case 1) it carries DATA|AOA|
+                // DELAYACKINFO — no ACK payload at all — with the start of
+                // the TLS ClientHello as data (MS-RDPEUDP 3.1.5.1.1 allows
+                // source packets appended to the ACK). 3.1.5.2 does not
+                // define a data-only first packet either way, so the only
+                // safe reading is the one that keeps mstsc working:
+                // transition, then process the packet normally. (Peeking at
+                // the packet first also corrupted it — decode_with_prefix
+                // swaps bytes in place, so a second decode undid the swap.)
                 self.transition_to_established(now);
                 self.handle_v2_packet(wire, now)
             }

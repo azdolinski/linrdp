@@ -197,7 +197,7 @@ pub(crate) fn resolve_display(
     console: bool,
     ambient: &str,
 ) -> String {
-    resolve_display_with(base, user, range, console, ambient, desktop_is_live)
+    resolve_display_with(base, user, range, console, ambient, recorded_is_live)
 }
 
 /// [`resolve_display`], with the desktop-liveness probe injected. See
@@ -262,13 +262,25 @@ fn create(
     // session.
     let lease = display_alloc::allocate(base, range)?;
     let display = lease.number;
-    // The number is ours (the claim is held from here on), but a record
-    // from a SIGKILLed predecessor on this slot may still exist. The keeper
-    // publishes a fresh one in a moment; until then `wait_for_record` would
-    // read the STALE one — for the same user it failed the liveness check
-    // below before this keeper ever started, and for another user the
-    // ownership check refused the login while the keeper built an orphan.
-    let _ = forget(base, display);
+    // The number is ours (the claim is held from here on), but a record from
+    // a predecessor on this slot may still exist. Two cases:
+    //  - a DEAD predecessor (SIGKILL): clear it, or `wait_for_record` reads
+    //    the stale record before this keeper publishes — the same user fails
+    //    the liveness check before the keeper ever starts, another user gets
+    //    refused while the keeper builds an orphan;
+    //  - a LIVE desktop that outlived its keeper (adoption — the allocator's
+    //    veto is X11-only, so a headless GNOME slot is not protected): its
+    //    record must NOT be cleared, and the new keeper must not be started
+    //    on top of it. Refuse this login instead of destroying the session.
+    if let Some(previous) = registry::read_one(base, display) {
+        if recorded_is_live(&previous) {
+            anyhow::bail!(
+                "display :{display} still serves a running session of {} — log out of it first",
+                previous.user
+            );
+        }
+        let _ = forget(base, display);
+    }
     let start = (spec.start)();
 
     // From here the keeper owns the claim. On failure the lease is dropped

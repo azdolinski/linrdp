@@ -107,8 +107,11 @@ impl ConnectTimeAutoDetection {
                 // timestamp (the current system time in milliseconds)".
                 // `new()` received the Client Info arrival, but credential
                 // validation (PAM — seconds, possibly) runs between that and
-                // this send; stamping from the earlier instant inflated
-                // every RTT sample by the logon time.
+                // this send, inflating every sample by the logon time. This
+                // step waits for no input, so the reading comes from the
+                // driver's no-input step (ironrdp-async stamps it with the
+                // current time); a driver that passes None keeps the old
+                // stamp rather than reading a clock — sans-I/O stays clockless.
                 if received_at.is_some() {
                     self.rtt_sent_at = received_at;
                 }

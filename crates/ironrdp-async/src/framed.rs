@@ -292,7 +292,11 @@ where
 
         sequence.step(&pdu, framed.last_read_at(), buf)
     } else {
-        sequence.step_no_input(buf)
+        // A step that waits for no input still advances time: the sequence
+        // may stamp a send (MS-RDPBCGR 3.3.5.14 — the RTT Measure Request
+        // must carry the time of ITS sending). Passing None here made every
+        // such stamp fall back to a stale earlier reading.
+        sequence.step(&[], Some(monotonic_now()), buf)
     }
 }
 

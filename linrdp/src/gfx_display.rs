@@ -1534,6 +1534,18 @@ impl EgfxUpdates {
     /// is paid only on the carrier's FrameAcknowledge, or forcefully (full
     /// repaint + IDR) when the client stops confirming altogether.
     fn reconcile_debt_with_acks(&mut self, handle: &GfxHandle) {
+        // Orphan recovery runs whether or not a debt carrier exists: partials
+        // the client discarded while acking everything else leak in-flight
+        // slots until backpressure freezes the picture — and with no carrier
+        // outstanding nothing else would ever trip the watchdog.
+        let orphans = {
+            let mut server = handle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            server.frames_expire_if_window_full(ACK_STALE_AFTER)
+        };
+        if orphans > 0 {
+            tracing::debug!(orphans, "EGFX: retired orphaned frames blocking the window");
+        }
+
         if !self.pending_full {
             self.debt_sent_frame = None;
             self.debt_sent_covers = None;
@@ -1559,6 +1571,9 @@ impl EgfxUpdates {
         // moment it ships (the global-oldest check did exactly that: one
         // dropped frame turned into a full repaint + IDR per tick).
         let carrier_age = server.frames_frame_age(sent);
+        // ...and only when the client confirmed NOTHING since it shipped: a
+        // slow-but-alive client (acks every 6-10 s) is not a lost carrier.
+        let no_ack_since = server.frames_no_ack_since(sent);
         drop(server);
 
         if !still_unacked {
@@ -1582,9 +1597,9 @@ impl EgfxUpdates {
         }
 
         // Still outstanding: if the carrier itself has sat unacknowledged
-        // too long, treat it as lost — repaint everything losslessly from a
-        // clean IDR.
-        if carrier_age.is_some_and(|age| age >= ACK_STALE_AFTER) {
+        // too long AND the client confirmed nothing since — treat it as
+        // lost: repaint everything losslessly from a clean IDR.
+        if carrier_age.is_some_and(|age| age >= ACK_STALE_AFTER) && no_ack_since {
             tracing::warn!(
                 sent,
                 stale_for_secs = ACK_STALE_AFTER.as_secs(),

@@ -543,6 +543,14 @@ pub struct FrameTracker {
     total_sent: u64,
     /// Total frames acknowledged
     total_acked: u64,
+    /// When the last FrameAcknowledge arrived. The stale-ack watchdog must
+    /// condemn a carrier only when the client confirmed NOTHING since that
+    /// carrier shipped — a slow-but-alive client (acks every 6-10 s) would
+    /// otherwise earn a full repaint + IDR per horizon.
+    last_ack_at: Option<Instant>,
+    /// Frames retired by the stale-ack recovery. Their late acknowledgments
+    /// are expected, not a protocol violation — keep them quiet.
+    retired: Vec<u32>,
     /// Tracks last-emitted backpressure state for edge-triggered transition
     /// logging. Without this, callers either log nothing (and the failure is
     /// invisible) or log every call (and the log floods at 30+/sec). Edge
@@ -576,6 +584,8 @@ impl FrameTracker {
             max_in_flight: DEFAULT_MAX_FRAMES_IN_FLIGHT,
             total_sent: 0,
             total_acked: 0,
+            last_ack_at: None,
+            retired: Vec::new(),
             last_backpressure_state: false,
             last_ack_suspended_state: false,
             untracked_before: None,
@@ -696,6 +706,7 @@ impl FrameTracker {
         if info.is_some() {
             self.total_acked += 1;
             self.untracked_before = None;
+            self.last_ack_at = Some(Instant::now());
         }
         // Edge-trigger after remove so an ack that releases backpressure logs.
         self.emit_state_transitions();
@@ -835,8 +846,57 @@ impl FrameTracker {
     /// supersedes their content anyway. Returns how many were retired.
     pub fn expire_older_than(&mut self, min_age: Duration) -> usize {
         let before = self.unacknowledged.len();
-        self.unacknowledged.retain(|_, info| info.sent_at.elapsed() < min_age);
+        let stale: Vec<u32> = self
+            .unacknowledged
+            .iter()
+            .filter(|(_, info)| info.sent_at.elapsed() >= min_age)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &stale {
+            self.unacknowledged.remove(id);
+        }
+        self.retired.extend(stale);
+        // Bounded: only recent retirements can still receive a late ack.
+        if self.retired.len() > 256 {
+            let drop = self.retired.len() - 256;
+            self.retired.drain(0..drop);
+        }
         before - self.unacknowledged.len()
+    }
+
+    /// Retire stale frames ONLY when the window is actually full — orphaned
+    /// frames (a client that discarded a partial and acked everything else)
+    /// otherwise leak in-flight slots until backpressure freezes the picture
+    /// with no carrier to trip the watchdog.
+    pub fn expire_if_window_full(&mut self, min_age: Duration) -> usize {
+        let full = self.in_flight() >= self.max_in_flight;
+        let stale = self.oldest_unacked_age().is_some_and(|age| age >= min_age);
+        if full && stale {
+            self.expire_older_than(min_age)
+        } else {
+            0
+        }
+    }
+
+    /// Whether the client sent NO acknowledgment since `frame_id` shipped —
+    /// the difference between a lost carrier and a slow-but-alive client.
+    pub fn no_ack_since(&self, frame_id: u32) -> bool {
+        match (self.unacknowledged.get(&frame_id), self.last_ack_at) {
+            (Some(info), Some(last_ack)) => last_ack < info.sent_at,
+            (Some(_), None) => true,
+            (None, _) => false, // not tracked — nothing to wait for
+        }
+    }
+
+    /// Consume a retired frame id: its late acknowledgment is expected and
+    /// must not be reported as a protocol violation.
+    pub fn take_retired(&mut self, frame_id: u32) -> bool {
+        if let Some(pos) = self.retired.iter().position(|id| *id == frame_id) {
+            self.retired.remove(pos);
+            true
+        } else {
+            false
+        }
     }
 
     /// Forget frame bookkeeping WITHOUT touching the acknowledgment mode.
@@ -845,9 +905,15 @@ impl FrameTracker {
     /// (MS-RDPEGFX 3.2.5.13) outlives the resize. Resetting `ack_suspended`
     /// here made the server track frames a suspended client will never
     /// confirm, pinning backpressure on after `max_in_flight` frames.
+    ///
+    /// The queue-depth sample is cleared too: the client's decoder is reset
+    /// by the same resize, and a fresh-but-high reading from before it held
+    /// the first post-resize frame for up to CLIENT_QUEUE_DEPTH_STALE_AFTER.
     pub fn forget_frames(&mut self) {
         self.unacknowledged.clear();
         self.untracked_before = None;
+        self.client_queue_depth = 0;
+        self.client_queue_depth_at = None;
     }
 
     /// Clear all tracking state
@@ -857,6 +923,8 @@ impl FrameTracker {
         self.client_queue_depth_at = None;
         self.ack_suspended = false;
         self.untracked_before = None;
+        self.last_ack_at = None;
+        self.retired.clear();
     }
 }
 
@@ -873,7 +941,7 @@ pub struct CodecCapabilities {
     /// AVC444 (H.264 4:4:4) is available
     pub avc444: bool,
 
-    /// AVC444v2 layout (cap version >= 10.6) is available.
+    /// AVC444v2 layout (cap version >= 10.1, MS-RDPEGFX 1.7) is available.
     pub avc444v2: bool,
     /// Small cache mode
     pub small_cache: bool,
@@ -1369,7 +1437,7 @@ impl GraphicsPipelineServer {
         self.codec_caps.avc444
     }
 
-    /// Check if the AVC444v2 layout (cap version >= 10.6) is available
+    /// Check if the AVC444v2 layout (cap version >= 10.1, MS-RDPEGFX 1.7) is available
     #[must_use]
     pub fn supports_avc444v2(&self) -> bool {
         self.codec_caps.avc444v2
@@ -1412,6 +1480,20 @@ impl GraphicsPipelineServer {
             } else {
                 height
             };
+
+            // MS-RDPEGFX 2.2.2.14 caps both dimensions at 32766 px — the
+            // decoder rejects anything larger, so the auto-sent ResetGraphics
+            // obeys the same refusal as an explicit resize().
+            if u32::from(desktop_width) > MAX_RESET_GRAPHICS_WIDTH_HEIGHT
+                || u32::from(desktop_height) > MAX_RESET_GRAPHICS_WIDTH_HEIGHT
+            {
+                warn!(
+                    width = desktop_width,
+                    height = desktop_height,
+                    "ResetGraphics exceeds the 32766 px limit — surface not created"
+                );
+                return None;
+            }
 
             // KRdp (and Windows) populate a MONITOR_PRIMARY monitor covering
             // the desktop; an empty monitor array has no reference behavior.
@@ -1598,6 +1680,22 @@ impl GraphicsPipelineServer {
 
     pub fn frames_total_acked(&self) -> u64 {
         self.frames.total_acked()
+    }
+
+    /// Whether the client sent no acknowledgment since `frame_id` shipped
+    /// (lost carrier vs. slow-but-alive client).
+    pub fn frames_no_ack_since(&self, frame_id: u32) -> bool {
+        self.frames.no_ack_since(frame_id)
+    }
+
+    /// Retire stale frames when the window is full (orphan recovery).
+    pub fn frames_expire_if_window_full(&mut self, min_age: std::time::Duration) -> usize {
+        self.frames.expire_if_window_full(min_age)
+    }
+
+    /// Consume a retired frame id — its late ack is expected, not a violation.
+    pub fn frames_take_retired(&mut self, frame_id: u32) -> bool {
+        self.frames.take_retired(frame_id)
     }
 
     /// Age of one specific unacknowledged frame, if it is still outstanding.
@@ -2461,6 +2559,13 @@ impl GraphicsPipelineServer {
             debug!(
                 frame_id = pdu.frame_id,
                 queue_depth, "EGFX FrameAcknowledge for a frame sent while acknowledgements were suspended"
+            );
+        } else if self.frames.take_retired(pdu.frame_id) {
+            // A frame the stale-ack recovery retired: the client confirmed it
+            // late (slow decoder, deep queue). Expected, not a violation.
+            debug!(
+                frame_id = pdu.frame_id,
+                queue_depth, "EGFX FrameAcknowledge for a frame retired by the stale-ack recovery"
             );
         } else {
             // PROTOCOL COMPLIANCE: per MS-RDPEGFX 2.2.4.3 the client MUST only

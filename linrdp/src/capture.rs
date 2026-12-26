@@ -422,6 +422,12 @@ const GRAB_RECONNECT_RETRY_EVERY: u32 = 60;
 /// (missing extension, non-local display, tight `shmmax`) shows up as a run.
 const SHM_MAX_FAILURES: u32 = 5;
 
+/// How soon a failed DAMAGE setup is retried: often enough that one
+/// transient failure does not cost the session the damage gate, rarely
+/// enough that an extension genuinely missing from the server does not put
+/// a round-trip into every poll.
+const DAMAGE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
 /// A MIT-SHM segment attached to the grabber's X connection: the server
 /// writes `ShmGetImage` results straight into this memory instead of
 /// streaming the whole frame back over the socket.
@@ -645,10 +651,11 @@ pub(crate) struct ScreenGrabber {
     damage: Option<damage::Damage>,
     /// Set once DAMAGE has been judged unusable — grab every poll, as before.
     damage_ok: bool,
-    /// Whether the DAMAGE setup was attempted on this connection. A failed
-    /// setup must not re-probe: retrying and logging on every poll put a
-    /// full round-trip and a log line into each frame.
-    damage_tried: bool,
+    /// When to retry the DAMAGE setup after a failed attempt. A failed setup
+    /// must not re-probe every poll (a round-trip and a log line per frame),
+    /// but ONE transient failure (EMFILE under a burst of workers, a slow
+    /// query_version reply) must not blind-poll the whole session either.
+    damage_retry_at: Option<Instant>,
     /// The next poll grabs unconditionally (first grab, reconnect, resize).
     force_grab: bool,
     /// Fixed desktop size (`session.fixed_size`): when set, the grabber re-asserts
@@ -680,7 +687,7 @@ impl ScreenGrabber {
             shm_broken: false,
             damage: None,
             damage_ok: false,
-            damage_tried: false,
+            damage_retry_at: None,
             force_grab: true,
             fixed_size: None,
             next_size_check: Instant::now(),
@@ -738,7 +745,7 @@ impl ScreenGrabber {
                 // Same for the damage object (connection-scoped resource).
                 self.damage = None;
                 self.damage_ok = false;
-                self.damage_tried = false;
+                self.damage_retry_at = None;
                 self.force_grab = true;
                 true
             }
@@ -992,11 +999,16 @@ impl ScreenGrabber {
     /// behavior). Pending events are drained; anything that is not a damage
     /// notification is discarded.
     fn damage_pending(&mut self) -> bool {
-        if !self.damage_ok && !self.damage_tried {
-            self.damage_tried = true;
+        if !self.damage_ok && self.damage_retry_at.is_none_or(|at| Instant::now() >= at) {
+            let first_attempt = self.damage_retry_at.is_none();
             self.damage_ok = self.setup_damage();
             if !self.damage_ok {
-                tracing::warn!("X DAMAGE unavailable — capturing with blind polling");
+                self.damage_retry_at = Some(Instant::now() + DAMAGE_RETRY_INTERVAL);
+                if first_attempt {
+                    tracing::warn!(
+                        "X DAMAGE unavailable — capturing with blind polling (retrying every 5 s)"
+                    );
+                }
                 return true;
             }
         }

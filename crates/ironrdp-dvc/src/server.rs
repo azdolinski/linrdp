@@ -730,6 +730,7 @@ fn close_pdu(channel_id: u32) -> SvcMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pdu::CreationStatus;
 
     struct TestDvc;
 
