@@ -184,9 +184,171 @@ pub(crate) fn wait_for_record(
     anyhow::bail!("the session keeper for :{display} did not become ready within {timeout:?}")
 }
 
+/// Everything the adoption keeper is told to do.
+///
+/// An adoption keeper exists because a desktop may outlive the keeper that
+/// started it (the desktop runs in its own logind scope precisely so it
+/// survives a supervisor restart, while the keeper does not). Until now such
+/// a desktop was only *attached to*: nothing watched it, so a logout left
+/// an X server with no desktop and a record advertising it — the next
+/// login got a black screen. The adoption keeper gives the desktop back
+/// what its first keeper provided: a claim on the slot, a watch, and a
+/// teardown.
+///
+/// It has no PAM handle — the password is long gone — so it cannot close
+/// the logind session the way the first keeper did; it ends the session
+/// through logind by id instead, best effort.
+pub(crate) struct AdoptArgs {
+    pub(crate) user: String,
+    pub(crate) display: u16,
+    pub(crate) state_dir: PathBuf,
+    /// The inherited descriptor already holding this display's `flock`,
+    /// taken by the worker that decided to adopt (the lock was free — that
+    /// is what "the keeper is gone" means).
+    pub(crate) lock_fd: std::os::fd::RawFd,
+    /// The inherited descriptor holding the account's claim.
+    pub(crate) account_fd: std::os::fd::RawFd,
+}
+
+/// How often the adoption keeper checks that the desktop is still there.
+const ADOPTION_POLL: core::time::Duration = core::time::Duration::from_secs(2);
+
+/// Run as the adoption keeper. Returns when the adopted session is over.
+pub(crate) fn run_adoption(args: &AdoptArgs) -> anyhow::Result<()> {
+    let account = super::AccountLock::adopt(args.account_fd)?;
+    let lease = display_alloc::DisplayLease::adopt(&args.state_dir, args.display, args.lock_fd)
+        .with_context(|| format!("take over the claim on display :{}", args.display))?;
+
+    let rec = registry::read_one(&args.state_dir, args.display)
+        .with_context(|| format!("no session record to adopt on :{}", args.display))?;
+    anyhow::ensure!(
+        rec.user == args.user,
+        "the session recorded on :{} belongs to {}, not to {}",
+        args.display,
+        rec.user,
+        args.user
+    );
+    let backend = super::backends::by_id(&rec.backend)
+        .with_context(|| format!("this build has no desktop backend called {}", rec.backend))?;
+
+    lease.record_owner(&args.user)?;
+    tracing::info!(
+        user = %args.user,
+        display = args.display,
+        backend = backend.id(),
+        procs = rec.procs.len(),
+        "adoption keeper: supervising a desktop that outlived its keeper"
+    );
+
+    // It may have died in the window between the worker's probe and this
+    // process: an immediate check turns that into a clean teardown instead
+    // of a loop that finds nothing to watch.
+    let ended_by = loop {
+        if let Some(ended) = adoption_ended(&rec, &|proc| proc.is_alive(), &|| backend.is_live(&rec)) {
+            break ended;
+        }
+        std::thread::sleep(ADOPTION_POLL);
+    };
+    tracing::info!(
+        user = %args.user,
+        display = args.display,
+        ended_by,
+        "adopted session over — tearing it down"
+    );
+
+    // Whichever half died, the other must not outlive it (an X server with
+    // no desktop is the black screen this keeper exists to prevent).
+    for proc in &rec.procs {
+        if proc.is_alive() {
+            super::process::stop(*proc);
+        }
+    }
+    // Best effort: end the logind session so its scope goes with it. Without
+    // a PAM handle this is the only handle on it; the processes are already
+    // stopped above, so a failure here leaves nothing running either way.
+    if let Some(id) = rec.logind_id.as_deref().filter(|id| !id.is_empty()) {
+        let status = std::process::Command::new("loginctl")
+            .arg("terminate-session")
+            .arg(id)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            tracing::debug!(session = id, "logind session already gone or could not be ended");
+        }
+    }
+    let _ = registry::forget_record(&args.state_dir, args.display);
+    drop(lease); // releases the flock; the number is free again
+    drop(account);
+    Ok(())
+}
+
+/// Whether the adopted session has ended, and by what.
+///
+/// Split out from the loop so the rule can be tested without processes: a
+/// record with pinned processes is judged by THEM (a logout ends the
+/// desktop while the X server lives on — the display probe would miss it);
+/// a record from before the field existed can only ask the display.
+pub(crate) fn adoption_ended(
+    rec: &registry::SessionRecord,
+    alive: &impl Fn(&registry::Proc) -> bool,
+    display_live: &impl Fn() -> bool,
+) -> Option<&'static str> {
+    if rec.procs.is_empty() {
+        return if display_live() { None } else { Some("the display stopped answering") };
+    }
+    if rec.procs.iter().all(|proc| alive(proc)) {
+        None
+    } else {
+        Some("a session process exited")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rule the adoption keeper lives by, without a process in sight:
+    /// pinned processes are judged by themselves — a logout ends the desktop
+    /// while the X server lives on, and the display probe alone would call
+    /// that session alive forever (the black screen this keeper replaces).
+    #[test]
+    fn an_adopted_session_ends_when_any_of_its_processes_does() {
+        let me = std::process::id().try_into().expect("pid fits i32");
+        let live = registry::Proc::of(me).expect("start time");
+        let dead = registry::Proc {
+            pid: me,
+            start_ticks: live.start_ticks.wrapping_add(1),
+        };
+        let yes = |_: &registry::Proc| true;
+        let real = |proc: &registry::Proc| proc.is_alive();
+
+        let mut rec = registry::SessionRecord {
+            user: "alice".to_owned(),
+            display: 11,
+            runtime_dir: "/run/user/1001".to_owned(),
+            xauthority: String::new(),
+            locked: false,
+            logind_id: None,
+            bus: None,
+            backend: super::super::backends::x11::ID.to_owned(),
+            procs: vec![live, dead],
+        };
+        assert_eq!(
+            adoption_ended(&rec, &real, &|| true),
+            Some("a session process exited"),
+            "a dead desktop process ends the session even with the display answering"
+        );
+
+        rec.procs = vec![live];
+        assert_eq!(adoption_ended(&rec, &real, &|| false), None, "all processes alive: not over");
+
+        // A record from before the field existed can only ask the display.
+        rec.procs = Vec::new();
+        assert_eq!(adoption_ended(&rec, &yes, &|| false), Some("the display stopped answering"));
+        assert_eq!(adoption_ended(&rec, &yes, &|| true), None);
+    }
 
     /// A record that names somebody else is never this login's session.
     ///
@@ -210,6 +372,7 @@ mod tests {
                 logind_id: None,
                 bus: None,
                 backend: crate::session::backends::x11::ID.to_owned(),
+                procs: Vec::new(),
             },
         )
         .expect("seed bob");

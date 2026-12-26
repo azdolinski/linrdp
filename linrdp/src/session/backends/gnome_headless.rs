@@ -464,6 +464,12 @@ fn serve(keeper: crate::session::keeper_main::Keeper<'_>, launcher: Launcher) ->
         logind_id,
         bus: Some(layout.local_bus.clone()),
         backend: ID.to_owned(),
+        // The session is its bus and its shell: pin both for an adoption
+        // keeper, which is not their parent and cannot wait on them.
+        procs: [bus_pid, shell_pid]
+            .into_iter()
+            .filter_map(registry::Proc::of)
+            .collect(),
     };
     lease.record_owner(&args.user)?;
     registry::write_record(&args.state_dir, &rec)?;

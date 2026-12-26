@@ -195,6 +195,38 @@ pub(crate) fn lock_is_free(base: &Path, number: u16) -> bool {
     unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
 }
 
+/// Claim ONE specific display number — the adoption path.
+///
+/// The worker has just found a live desktop whose keeper is gone; the lock
+/// is free, and taking it here (instead of letting the adoption keeper take
+/// it later) keeps the number continuously claimed from this moment to the
+/// keeper's last copy of the descriptor — the same handoff [`allocate`]
+/// performs. Fails when a concurrent adoption won the race; the caller then
+/// simply serves the desktop unwatched, exactly as before this existed.
+pub(crate) fn claim(base: &Path, number: u16) -> anyhow::Result<DisplayLease> {
+    let path = lock_path(base, number);
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    // SAFETY: a valid open fd; LOCK_NB returns EWOULDBLOCK rather than
+    // blocking when another holder has the lock.
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    anyhow::ensure!(
+        locked,
+        "display :{number} was claimed by someone else in the meantime — not adopting"
+    );
+    Ok(DisplayLease {
+        number,
+        base: base.to_path_buf(),
+        _lock: file,
+    })
+}
+
 /// Claim the lowest free display number in `range`.
 pub(crate) fn allocate(base: &Path, range: RangeInclusive<u16>) -> anyhow::Result<DisplayLease> {
     allocate_with(base, range, is_served)

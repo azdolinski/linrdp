@@ -13,6 +13,7 @@ pub(crate) mod pam_session;
 pub(crate) mod privilege;
 pub(crate) mod registry;
 pub(crate) mod router;
+pub(crate) mod process;
 pub(crate) mod xauth;
 pub(crate) mod runtime_dir;
 
@@ -445,6 +446,89 @@ fn spawn_keeper(
     Ok(())
 }
 
+/// Start an adoption keeper for a desktop that outlived its keeper.
+///
+/// Called from `attach_or_create` the moment a live desktop is found with a
+/// free lock. The worker takes the claim itself and hands it over on a fixed
+/// descriptor (the same handoff `create` performs for a new keeper), and the
+/// account claim with it, so from this instant the desktop is watched again:
+/// a logout ends the whole session instead of leaving an X server with no
+/// desktop behind a record that advertises one.
+fn spawn_adoption_keeper(
+    base: &Path,
+    rec: &registry::SessionRecord,
+    account: &AccountLock,
+) -> anyhow::Result<()> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    let lease = display_alloc::claim(base, rec.display)?;
+    let lock_fd = lease.into_handoff_fd();
+    // Keep the source away from destinations 4/5, as in `spawn_keeper`.
+    let account_fd = unsafe { libc::fcntl(account._file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
+    anyhow::ensure!(account_fd >= 0, "duplicate account lock: {}", std::io::Error::last_os_error());
+    let account_copy = unsafe { std::fs::File::from_raw_fd(account_fd) };
+
+    let exe = std::env::current_exe().context("locate the linrdp binary")?;
+    let mut command = Command::new(exe);
+    if !crate::config::path_is_default() {
+        command.arg("--config").arg(crate::config::path());
+    }
+    // SAFETY: the unsafe here is `pre_exec` below — its closure runs between
+    // fork and exec and calls only dup2 and fcntl, both async-signal-safe.
+    let mut child = unsafe { command
+        .arg("--adopt")
+        .arg("--adopt-user")
+        .arg(&rec.user)
+        .arg("--adopt-display")
+        .arg(rec.display.to_string())
+        .arg("--adopt-state-dir")
+        .arg(base)
+        .arg("--adopt-account-fd")
+        .arg("5")
+        .arg("--adopt-lock-fd")
+        .arg(KEEPER_LOCK_FD.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Place the claims on fixed descriptors and clear close-on-exec, so
+        // the keeper inherits the very open file descriptions whose `flock`
+        // they are.
+        //
+        // SAFETY: the closure runs between fork and exec and calls only
+        // async-signal-safe functions — no allocation, no locks.
+        .pre_exec(move || {
+            // SAFETY: runs in the forked child between fork and exec; dup2
+            // and fcntl are async-signal-safe.
+            unsafe {
+                if libc::dup2(lock_fd, KEEPER_LOCK_FD) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::dup2(account_fd, 5) < 0 || libc::fcntl(5, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(KEEPER_LOCK_FD, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        })
+        .spawn() }
+        .context("spawn the adoption keeper")?;
+
+    // This process's copy of the claim has done its job — the keeper holds
+    // its own — and the account copy with it.
+    // SAFETY: descriptors this function opened or duplicated, used by nothing else here.
+    unsafe {
+        libc::close(lock_fd);
+    }
+    drop(account_copy);
+    let status = child.wait().context("wait for the adoption keeper to detach")?;
+    anyhow::ensure!(status.success(), "the adoption keeper failed to start ({status})");
+    Ok(())
+}
+
 /// An exclusive claim on one account's session lifecycle.
 ///
 /// Held across "does this user have a session?" and "then make one", which
@@ -528,6 +612,25 @@ pub(crate) fn attach_or_create(
                 described(spec.backend),
             );
             tracing::info!(user, display = existing.display, "attached to the existing session");
+            // The desktop answered but nobody holds its slot: its keeper is
+            // gone. Serve it as before — and give it a keeper again, so a
+            // logout ends the session instead of leaving an X server with no
+            // desktop behind a record that still advertises one.
+            if keeper_is_gone(base, existing.display) {
+                match spawn_adoption_keeper(base, &existing, &account) {
+                    Ok(()) => tracing::info!(
+                        user,
+                        display = existing.display,
+                        "adoption keeper started for the desktop that outlived its keeper"
+                    ),
+                    Err(error) => tracing::warn!(
+                        user,
+                        display = existing.display,
+                        error = format!("{error:#}"),
+                        "could not start an adoption keeper — the desktop is served unwatched this time"
+                    ),
+                }
+            }
             return Ok(existing);
         }
         // The keeper holds the slot but the desktop is not answering: it is
@@ -629,6 +732,7 @@ mod tests {
                 logind_id: None,
                 bus: None,
                 backend: backends::x11::ID.to_owned(),
+                procs: Vec::new(),
             },
         )
         .expect("seed");
@@ -799,7 +903,7 @@ mod tests {
             let user = std::env::var("LINRDP_TEST_ACCOUNT_USER").unwrap();
             registry::write_record(&base, &registry::SessionRecord {
                 user, display: 51000, runtime_dir: "fixture".into(), xauthority: "fixture".into(), locked: false, logind_id: None, bus: None,
-                backend: backends::x11::ID.to_owned(),
+                backend: backends::x11::ID.to_owned(), procs: Vec::new(),
             }).unwrap();
             drop(account);
             return;

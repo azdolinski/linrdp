@@ -131,13 +131,15 @@ fn serve(keeper: Keeper<'_>) -> anyhow::Result<()> {
 
     tracing::debug!(runtime_dir = %runtime_dir, "PAM session open; writing the X cookie");
     let xauthority = xauth::write_cookie(&runtime_dir, args.display, &ids)?;
-    let rec = registry::SessionRecord {
+    let mut rec = registry::SessionRecord {
         user: args.user.clone(),
         display: args.display,
         runtime_dir,
         xauthority: xauthority.to_string_lossy().into_owned(),
         // The user is authenticating right now; they are about to look at it.
         locked: false,
+        // Filled in once both halves run — see below, before publishing.
+        procs: Vec::new(),
         logind_id,
         bus: None,
         backend: ID.to_owned(),
@@ -199,6 +201,13 @@ fn serve(keeper: Keeper<'_>) -> anyhow::Result<()> {
         }
     }
 
+    // Both halves are running: pin them for an adoption keeper, which —
+    // unlike this one — is not their parent and cannot wait on them.
+    rec.procs = [Some(x_pid), desktop_pid]
+        .into_iter()
+        .flatten()
+        .filter_map(registry::Proc::of)
+        .collect();
     lease.record_owner(&args.user)?;
     registry::write_record(&args.state_dir, &rec)?;
     drop(account); // A reconnect can now find the published session.

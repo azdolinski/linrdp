@@ -135,6 +135,9 @@ fn main() -> anyhow::Result<()> {
     if std::env::args().any(|arg| arg == "--keeper") {
         return keeper_main();
     }
+    if std::env::args().any(|arg| arg == "--adopt") {
+        return adoption_main();
+    }
 
     // The clipboard's file helper: one per session, running as the session
     // user so the worker never opens a user's files with root's credentials.
@@ -219,6 +222,33 @@ fn file_agent_main() -> anyhow::Result<()> {
     session::fileagent::agent_main(&user)
 }
 
+/// Detach from the worker that spawned us: the session must outlive the
+/// connection, and a keeper still in the worker's process group would be
+/// torn down with it.
+///
+/// setsid alone is not enough. This process is the worker's direct child,
+/// so the worker's wait() would block for the whole session — the login
+/// would hang before it ever checked whether the session came up. Fork
+/// once more: the parent exits so that wait() returns immediately, and the
+/// real keeper is re-parented to init.
+fn detach_from_worker() -> anyhow::Result<()> {
+    // SAFETY: fork from a single-threaded process that has not started a
+    // runtime; the child inherits a consistent address space.
+    match unsafe { libc::fork() } {
+        -1 => anyhow::bail!("fork the keeper: {}", std::io::Error::last_os_error()),
+        0 => {
+            // SAFETY: the child is not a group leader, so setsid succeeds.
+            unsafe { libc::setsid() };
+            Ok(())
+        }
+        // SAFETY: _exit avoids running atexit handlers and flushing buffers
+        // this forked copy shares with the worker.
+        _ => {
+            unsafe { libc::_exit(0) };
+        }
+    }
+}
+
 /// Own one user's session for its whole life (see `session::keeper_main`).
 fn keeper_main() -> anyhow::Result<()> {
     let mut args = pico_args::Arguments::from_env();
@@ -267,27 +297,8 @@ fn keeper_main() -> anyhow::Result<()> {
         None => anyhow::bail!("--keeper-size expects <WIDTHxHEIGHT>"),
     };
 
-    // Detach from the worker that spawned us: the session must outlive the
-    // connection, and a keeper still in the worker's process group would be
-    // torn down with it.
-    //
-    // setsid alone is not enough. This process is the worker's direct child,
-    // so the worker's wait() would block for the whole session — the login
-    // would hang before it ever checked whether the session came up. Fork
-    // once more: the parent exits so that wait() returns immediately, and the
-    // real keeper is re-parented to init.
-    // SAFETY: fork from a single-threaded process that has not started a
-    // runtime; the child inherits a consistent address space.
-    match unsafe { libc::fork() } {
-        -1 => anyhow::bail!("fork the keeper: {}", std::io::Error::last_os_error()),
-        0 => {
-            // SAFETY: the child is not a group leader, so setsid succeeds.
-            unsafe { libc::setsid() };
-        }
-        // SAFETY: _exit avoids running atexit handlers and flushing buffers
-        // this forked copy shares with the worker.
-        _ => unsafe { libc::_exit(0) },
-    }
+    // Detach from the worker: see `detach_from_worker`.
+    detach_from_worker()?;
 
     let args = session::keeper_main::KeeperArgs {
         user,
@@ -310,6 +321,56 @@ fn keeper_main() -> anyhow::Result<()> {
             display = display_number,
             error = format!("{error:#}"),
             "session keeper failed"
+        );
+    })
+}
+
+/// Own a user's session for the rest of its life (see
+/// `session::keeper_main::run_adoption`): a desktop that outlived the keeper
+/// that started it gets back a claim, a watch and a teardown.
+fn adoption_main() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    let mut args = pico_args::Arguments::from_env();
+    let _ = args.contains("--adopt");
+    let user: String = args.value_from_str("--adopt-user")?;
+    let display_number: u16 = args.value_from_str("--adopt-display")?;
+    let state_dir = session::keeper_main::state_dir_from(args.opt_value_from_str("--adopt-state-dir")?);
+    let lock_fd: std::os::fd::RawFd = args.value_from_str("--adopt-lock-fd")?;
+    let account_fd: std::os::fd::RawFd = args.value_from_str("--adopt-account-fd")?;
+    if let Some(path) = args.opt_value_from_str::<_, PathBuf>("--config")? {
+        config::set_path(path);
+    }
+
+    // Same tolerance as the keeper: a typo in a key this process does not
+    // read must not cost somebody their session's supervision.
+    let (log, complaint) = match config::load_strict(config::path()) {
+        Ok(config) => (config.log, None),
+        Err(error) => (config::Log::default(), Some(format!("{error:#}"))),
+    };
+    logging::setup(&log);
+    if let Some(complaint) = complaint {
+        tracing::warn!(
+            error = %complaint,
+            "adoption keeper: cannot read the configuration — logging with the built-in defaults, and adopting anyway"
+        );
+    }
+
+    // Detach from the worker: see `detach_from_worker`.
+    detach_from_worker()?;
+
+    let args = session::keeper_main::AdoptArgs {
+        user,
+        display: display_number,
+        state_dir,
+        lock_fd,
+        account_fd,
+    };
+    session::keeper_main::run_adoption(&args).inspect_err(|error| {
+        tracing::error!(
+            display = display_number,
+            error = format!("{error:#}"),
+            "adoption keeper failed"
         );
     })
 }

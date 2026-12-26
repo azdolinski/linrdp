@@ -12,6 +12,45 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 
+/// One of the session's own processes, pinned by the kernel's start time.
+///
+/// A pid alone is ambiguous: once the process is gone the number can be
+/// reused, and an adoption keeper polling `kill(pid, 0)` would read the
+/// next occupant as a session that never ends. The start time
+/// (`/proc/<pid>/stat` field 22) makes the pair unique for the life of the
+/// boot, so a recycled pid reads as what it is — a different process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Proc {
+    pub(crate) pid: i32,
+    pub(crate) start_ticks: u64,
+}
+
+impl Proc {
+    /// The process `pid` right now, or `None` if it is already gone.
+    pub(crate) fn of(pid: i32) -> Option<Self> {
+        let start_ticks = super::process::start_ticks(pid)?;
+        Some(Self { pid, start_ticks })
+    }
+
+    /// Whether THIS process (this pid at this start time) is still running.
+    /// A zombie counts as dead — see [`super::process::is_alive`].
+    pub(crate) fn is_alive(&self) -> bool {
+        super::process::is_alive(self)
+    }
+
+    fn encode(&self) -> String {
+        format!("{}:{}", self.pid, self.start_ticks)
+    }
+
+    fn decode(field: &str) -> Option<Self> {
+        let (pid, start) = field.split_once(':')?;
+        Some(Self {
+            pid: pid.parse().ok()?,
+            start_ticks: start.parse().ok()?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionRecord {
     pub(crate) user: String,
@@ -44,6 +83,13 @@ pub(crate) struct SessionRecord {
     /// same way, and a login that would be served another way is refused
     /// rather than given a second desktop.
     pub(crate) backend: String,
+    /// The processes the session lives and dies with (the X server and the
+    /// desktop; the session bus and the shell). The keeper that started them
+    /// is their parent and waits on them; an ADOPTION keeper is not, and
+    /// polls this list instead — a logout that ends the desktop while the X
+    /// server lives on is exactly the black screen adoption used to serve.
+    /// Empty for records written before the field existed.
+    pub(crate) procs: Vec<Proc>,
 }
 
 pub(crate) fn record_path(base: &Path, display: u16) -> PathBuf {
@@ -63,6 +109,15 @@ pub(crate) fn write_record(base: &Path, rec: &SessionRecord) -> anyhow::Result<(
         body.push_str(&format!("bus={bus}\n"));
     }
     body.push_str(&format!("backend={}\n", rec.backend));
+    if !rec.procs.is_empty() {
+        let procs = rec
+            .procs
+            .iter()
+            .map(Proc::encode)
+            .collect::<Vec<_>>()
+            .join(",");
+        body.push_str(&format!("procs={procs}\n"));
+    }
     fs::write(&path, body).with_context(|| format!("write {}", path.display()))?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
         .with_context(|| format!("chmod {}", path.display()))?;
@@ -86,6 +141,13 @@ fn read_record(base: &Path, display: u16) -> Option<SessionRecord> {
         };
         legacy.to_owned()
     });
+    let procs = field("procs")
+        .map(|list| {
+            list.split(',')
+                .filter_map(Proc::decode)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     Some(SessionRecord {
         user: field("user")?,
         display: field("display")?.parse().ok()?,
@@ -97,6 +159,7 @@ fn read_record(base: &Path, display: u16) -> Option<SessionRecord> {
         logind_id: field("logind_id").filter(|id| !id.is_empty()),
         bus,
         backend,
+        procs,
     })
 }
 
@@ -174,6 +237,7 @@ mod tests {
             logind_id: Some(format!("{display}")),
             bus: None,
             backend: super::super::backends::x11::ID.to_owned(),
+            procs: Vec::new(),
         }
     }
 
