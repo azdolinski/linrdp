@@ -36,7 +36,7 @@ Trzy równoległe przeglądy (UDP/multitransport vs MS-RDPEUDP/RDPEDYC/RDPEDMT/R
 | 16 | capture | DAMAGE-unavailable: re-probe + warn co poll (~60/s). | 🛠 cec1b46: `damage_tried` |
 | 17 | worker | fd 4/5 bez CLOEXEC — dziedziczone przez dzieci. | 🛠 cec1b46 |
 | 18 | gnome-headless | `bridge_pid` nie zabijany na ścieżkach błędów. | 🛠 cec1b46 |
-| 19 | sesje | Zaadoptowana sesja X11 nie ma keepera: po wylogowaniu Xvfb żyje, rekord zostaje, reconnect = czarny ekran. Wymaga keepera adopcji (`--keeper --adopt`). | ⚪ otwarte (wysokie) |
+| 19 | sesje | Zaadoptowana sesja X11 nie ma keepera: po wylogowaniu Xvfb żyje, rekord zostaje, reconnect = czarny ekran. | 🛠 df07323: keeper adopcji (`linrdp --adopt`) — claim, watch po pid+starttime, teardown; E2E `tests/adoption_keeper.rs` |
 | 20 | MS-RDPEDYC 3.2.5.3.1 | Brak timeoutu na Soft-Sync Response: `tunnel_backlog` wisiał bezterminowo; spec: dane MUSZĄ iść po TCP. | 🛠 c2f390b: backlog trzyma wiadomości (nie bajty), po 10 s wraca na TCP; `abandon_soft_sync()` przywraca Idle |
 | 21 | MS-RDPEGFX 3.1.5.1 | Łączone GFX PDU w jednej wiadomości DVC gubione (pduLength bez pętli). | ⚪ otwarte (niskie) |
 | 22 | MS-RDPEDYC 3.3.3.1 | Brak timera 10 s na Capabilities Response — kanały Pending wiszą. | ⚪ otwarte (niskie) |
@@ -75,7 +75,11 @@ Pozostałe uwagi znawców (nierozwiązane, do kolejnej rundy): `KeptButUnrespons
 | fd 4/5 w dzieciach | 🛠 `keeper::spawn_child` zamyka w dziecku wszystkie fd >2 przed execve (`/proc/self/fd`) — lock znów znaczy „żyje keeper". |
 | `KeptButUnresponsive` bez limitu | 🛠 marker plikowy `display-N.unresponsive` (mtime = pierwsza odmowa); po 120 s rekord jest porzucany i startuje świeża sesja; odpowiedzi pulpitu kasują marker. Test rozszerzony. |
 
-Otwarte pozostaje #19 (keeper adopcji) — wymaga osobnego projektu.
+Pozycje #19–#20 zamknięte poniżej; otwarte zostają #21–#32 (niskie/średnie).
+
+### Keeper adopcji (df07323) — zamyka #19
+
+`attach_or_create` znajduje żywy pulpit z wolnym lockiem → sam bierze flock (`display_alloc::claim`, numer nigdy nie jest wolny w między czasie) i przekazuje go na fd 4/5 do `linrdp --adopt` razem z claimem konta. Keeper adopcji: czyta rekord, pilnuje procesów sesji zapisanych w rekordzie jako `procs=pid:starttime` (pid sam się recycluje — starttime nie; zombie liczy się jako martwy, bo reaping to czyjaś inna robota), co 2 s; gdy którykolwiek zgaśnie — zatrzymuje ocalałe (SIGTERM/SIGKILL bez waitpid, to nie jego dzieci), kończy sesję logind po id, usuwa rekord i zwalnia claimy. Rekordy sprzed pola `procs` spadają na sondę displayu. E2E: `tests/adoption_keeper.rs` + ręcznie na binarce (record usunięty 1.1 s po „logoucie", ocalały proces zatrzymany, lock zwolniony).
 
 ## Runda 3 (2026-12-26) — delta review
 
