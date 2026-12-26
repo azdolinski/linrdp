@@ -1,6 +1,6 @@
 # doc-diffs — rozbieżności kodu względem dokumentacji Microsoft
 
-Data: runda 1 — 2026-09-11 (audyt i naprawy, sekcja „Stan po naprawach (runda 1)"); runda 2 — 2026-09-24 (audyt) / 2026-09-26 (naprawy #8–#27, sekcja „Runda 2").
+Data: runda 1 — 2026-09-11 (audyt i naprawy, sekcja „Stan po naprawach (runda 1)"); runda 2 — 2026-09-24 (audyt) / 2026-09-26 (naprawy #8–#27, sekcja „Runda 2"); runda 3 — 2026-12-26 (delta review 77499e2); **runda 4 — 2026-12-26 (pełny audyt delty od rundy 5 + bug-hunt: 32 znaleziska, 17 naprawionych w 1137a8e i cec1b46, patrz „Runda 4")**.
 Zakres: `docs/microsoft-docs/` = **[MS-RDPBCGR]** (pełny spec, rev. 260309) + **[MS-RDPEA]** (Audio Output Virtual Channel Extension, rev. 240423). Weryfikacja server-side (LinRDP = serwer RDP; klient = mstsc/FreeRDP). Runda 2 dodatkowo: **[MS-RDPEDYC]**, **[MS-RDPEGFX]**, **[MS-RDPEAI]**, **[MS-RDPEMT]**, **[MS-RDPEUDP]**, **[MS-RDPEDISP]**.
 
 Legenda werdyktów:
@@ -11,6 +11,45 @@ Legenda werdyktów:
 - ⚫ **ŚWIADOMY OMIT** — celowo nieimplementowane (deprecated / poza zakresem), struktura PDU zwykle gotowa.
 - 🛠 **NAPRAWIONE** — rozbieżność usunięta w serii commitów po audycie (patrz fix-log niżej).
 - ↩ **KOREKTA** — werdykt rundy 1 okazał się błędny lub niepełny; poprawiony w rundzie 2 (obok numer PR z naprawą).
+
+## Runda 4 (2026-12-26) — delta od rundy 5 + bug-hunt
+
+Trzy równoległe przeglądy (UDP/multitransport vs MS-RDPEUDP/RDPEDYC/RDPEDMT/RDPBCGR; EGFX+DVC vs MS-RDPEGFX/RDPEDYC; logika aplikacji bez spec). Łącznie 32 znaleziska; poniżej naprawione (🛠) i otwarte.
+
+| # | Obszar | Znalezisko | Werdykt |
+|---|---|---|---|
+| 1 | gfx watchdog | Wiek nośnika długu liczony globalnie (najstarsza ramka) — jedna porzucona ramka = burza pełnych repaintów + IDR. | 🛠 1137a8e: `frame_age(carrier)` |
+| 2 | gfx watchdog | Repaint watchdoga nigdy nie wychodził: niepotwierdzone ramki trzymały `should_backpressure()`. | 🛠 1137a8e: `expire_older_than` przy tripie |
+| 3 | MS-RDPEGFX 3.2.5.13 | `resize()` zerował flagę SUSPEND klienta → po max_in_flight klatkach trwały backpressure (zamrożony obraz). | 🛠 1137a8e: `forget_frames()` zachowuje tryb ack |
+| 4 | cache kursora | Evicted wpis nie usuwany z mapy — aliasing slotów (zły kursor) + pamięć. | 🛠 1137a8e |
+| 5 | MS-RDPEUDP 3.1.5.1.1 | ISN zawsze 0 (MUST truly random, RFC 1948). | 🛠 1137a8e: getrandom |
+| 6 | MS-RDPEUDP 3.1.5.2/5.1.1 | Established na dowolnym ACK / pakiecie v2 bez ACK. | 🛠 1137a8e: walidacja snSourceAck + flaga ACK |
+| 7 | MS-RDPEDYC 2.2.2.2 | CreationStatus: dodatni HRESULT traktowany jako porażka. | 🛠 1137a8e: `is_success()` |
+| 8 | MS-RDPEDYC 2.2.3.2 | Komunikat ==1590 B fragmentowany (>= zamiast >). | 🛠 1137a8e |
+| 9 | MS-RDPEGFX 1.7 | YUV444v2 już od CAPSET 10.1, nie 10.6. | 🛠 1137a8e |
+| 10 | MS-RDPEGFX 2.2.2.14 | ResetGraphics bez walidacji ≤32766 px przy encode. | 🛠 1137a8e |
+| 11 | MS-RDPEMT 3.2.1 | Connection Store usuwał wpis przy SYN — retry z nowego portu gubiony. | 🛠 1137a8e |
+| 12 | MS-RDPBCGR 3.3.5.14 | RTT liczony od Client Info (czas PAM zawyżał próbkę). | 🛠 1137a8e |
+| 13 | sesje (484d253) | GNOME-headless: X11-only liveness → KAŻDY reconnect = drugi pulpit; `create()` też nigdy nie przechodził. | 🛠 cec1b46: `DesktopBackend::is_live` per backend |
+| 14 | sesje | Nieudany probe kasował rekord przy żywym keeperze → drugi pulpit. | 🛠 cec1b46: `Attach::KeptButUnresponsive` → odmowa |
+| 15 | sesje | `create()` czytał stary rekord po SIGKILL. | 🛠 cec1b46: forget po allocate |
+| 16 | capture | DAMAGE-unavailable: re-probe + warn co poll (~60/s). | 🛠 cec1b46: `damage_tried` |
+| 17 | worker | fd 4/5 bez CLOEXEC — dziedziczone przez dzieci. | 🛠 cec1b46 |
+| 18 | gnome-headless | `bridge_pid` nie zabijany na ścieżkach błędów. | 🛠 cec1b46 |
+| 19 | sesje | Zaadoptowana sesja X11 nie ma keepera: po wylogowaniu Xvfb żyje, rekord zostaje, reconnect = czarny ekran. Wymaga keepera adopcji (`--keeper --adopt`). | ⚪ otwarte (wysokie) |
+| 20 | MS-RDPEDYC 3.2.5.3.1 | Brak timeoutu na Soft-Sync Response: `tunnel_backlog` wisí bezterminowo; spec: dane MAJĄ iść po TCP. | ⚪ otwarte (średnie) |
+| 21 | MS-RDPEGFX 3.1.5.1 | Łączone GFX PDU w jednej wiadomości DVC gubione (pduLength bez pętli). | ⚪ otwarte (niskie) |
+| 22 | MS-RDPEDYC 3.3.3.1 | Brak timera 10 s na Capabilities Response — kanały Pending wiszą. | ⚪ otwarte (niskie) |
+| 23 | MS-RDPEUDP 3.1.1.3 | Brak odrzucania datagramów > MTU. | ⚪ otwarte (niskie) |
+| 24 | MS-RDPEUDP 3.1.5.1.1 | Brak fallbacku do v1/v2 przy złym cookieHash (świadomy omit — brak transferu v1/v2). | ⚫ do udokumentowania |
+| 25 | QoE | Pola `_us` trzymają ms (tylko nazewnictwo/komentarze). | ⚪ otwarte (niskie) |
+| 26 | sesje | Rekordy pisane nieatomowo; lock/unlock poza AccountLock. | ⚪ otwarte (średnie) |
+| 27 | gfx | Kształt kursora gubiony, gdy poll bez ramki (kontrakt poll_and_cursor). | ⚪ otwarte (średnie) |
+| 28 | capture | GRAB_TIMEOUT nie daje świeżego połączenia X (cache Arc<RustConnection>). | ⚪ otwarte (średnie) |
+| 29 | capture | Blokujące round-tripy X na wątku async bez timeoutu. | ⚪ otwarte (średnie) |
+| 30 | supervisor | Usunięcie listenera przesuwa indeksy `live` (dispatch po indeksie). | ⚪ otwarte (niskie) |
+| 31 | udp_dispatch | Trwały błąd `recv_from` → busy-loop. | ⚪ otwarte (niskie) |
+| 32 | backends | Błąd zapisu rekordu po starcie pulpitu = sierota na zajętym numerze; spawn_keeper: porażka stdin bez kill, wait bez timeoutu. | ⚪ otwarte (niskie) |
 
 ## Runda 3 (2026-12-26) — delta review
 
