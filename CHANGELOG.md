@@ -13,6 +13,17 @@ Releasing is driven by this file: a push to `main` that adds a new
 
 ## [Unreleased]
 
+### Fixed
+
+- **A second client on the same account takes the desktop over.** Each
+  connection is served by a process of its own, and nothing told the earlier
+  one to leave, so both clients stayed attached to one screen. With different
+  window sizes each kept resizing it back to its own every two seconds: the
+  picture jumped, with black bars and smeared frames, for both. The newest
+  authenticated connection now wins, as on Windows, and the earlier client is
+  disconnected with `ERRINFO_DISCONNECTED_BY_OTHERCONNECTION`. The same holds
+  for GNOME sessions and for the shared screen of `session.console`.
+
 ---
 
 ## [0.1.2] - 2026-10-02

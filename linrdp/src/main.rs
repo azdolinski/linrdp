@@ -1024,6 +1024,10 @@ async fn serve() -> anyhow::Result<()> {
         // report and the log says 0.0.0.0:0.
         server.set_peer_addr(std_stream.peer_addr().ok());
         let stream = tokio::net::TcpStream::from_std(std_stream).context("adopt the handed-over socket")?;
+        // `with_preempt_existing_session` acts in `RdpServer::run` only, which
+        // sees every connection. This process sees one, so a takeover arrives
+        // from the worker of the newer connection instead.
+        session::takeover::leave_when_evicted(server.event_sender().clone())?;
         server.run_connection(stream).await?;
         return Ok(());
     }

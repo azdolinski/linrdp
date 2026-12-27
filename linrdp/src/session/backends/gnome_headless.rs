@@ -323,6 +323,7 @@ fn bind(
         rec.display,
         rec.user
     );
+    let rec = crate::session::takeover::claim_session(login.state_dir, &rec)?;
     let bus = rec.bus.clone().context("the session record names no bus")?;
     let ids = crate::session::privilege::lookup_user(user)?;
     let target = mutter::GnomeSession {

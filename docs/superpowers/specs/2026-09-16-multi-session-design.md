@@ -174,7 +174,7 @@ no PAM session and no privilege drop, exactly as today.
 | X dies | Session is torn down and removed; the next connection creates a fresh one. |
 | Worker crashes | Session survives (that is the point). The supervisor reaps the child. |
 | Supervisor restarts | Sessions survive. The map is rebuilt from logind plus the display locks on first use. |
-| Same user connects twice | Second connection attaches to the same session. Concurrent workers on one display are rejected for now — the first holder wins — because two workers injecting input into one X server is a separate feature (shadowing). |
+| Same user connects twice | The second connection attaches to the same session and takes it over: the first worker disconnects its client with `ERRINFO_DISCONNECTED_BY_OTHERCONNECTION`, finishes its teardown and exits before the second one binds (`linrdp/src/session/takeover.rs`). Two workers sharing one X server is a separate feature (shadowing). |
 
 ## Testing
 

@@ -82,6 +82,8 @@ fn bind(login: &Login<'_>) -> anyhow::Result<()> {
         rec.user
     );
 
+    let rec = crate::session::takeover::claim_session(login.state_dir, &rec)?;
+
     // The gate, not the environment, is what the capture and input paths
     // trust. Binding also sets the environment for the subsystems that start
     // later and read it (clipboard, selection owner).

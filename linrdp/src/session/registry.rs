@@ -38,11 +38,11 @@ impl Proc {
         super::process::is_alive(self)
     }
 
-    fn encode(&self) -> String {
+    pub(super) fn encode(&self) -> String {
         format!("{}:{}", self.pid, self.start_ticks)
     }
 
-    fn decode(field: &str) -> Option<Self> {
+    pub(super) fn decode(field: &str) -> Option<Self> {
         let (pid, start) = field.split_once(':')?;
         Some(Self {
             pid: pid.parse().ok()?,

@@ -64,6 +64,7 @@ fn bind(login: &Login<'_>, target: &GnomeSession) -> anyhow::Result<()> {
         target.uid,
         ids.uid
     );
+    crate::session::takeover::claim_account(login.state_dir, user)?;
     mutter::attach(user, target, AttachOptions::console(size), size)?;
     gate::bind_compositor("gnome", user, &target.runtime_dir.to_string_lossy(), size)?;
     tracing::info!(user, "routed to the user's GNOME session");

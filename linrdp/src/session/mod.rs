@@ -14,6 +14,7 @@ pub(crate) mod privilege;
 pub(crate) mod registry;
 pub(crate) mod router;
 pub(crate) mod process;
+pub(crate) mod takeover;
 pub(crate) mod xauth;
 pub(crate) mod runtime_dir;
 
