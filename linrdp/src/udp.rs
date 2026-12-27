@@ -25,13 +25,13 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use ironrdp_rdpemt::TunnelConfig;
-use ironrdp_rdpeudp_tokio::{DatagramPort, UdpAcceptConfig, accept_udp_dispatched, cookie_hash};
+use ironrdp_rdpeudp_tokio::{AnswerSocket, DatagramPort, UdpAcceptConfig, accept_udp_dispatched, cookie_hash};
 use ironrdp_server::{MultiTransportRequest, TlsIdentityCtx};
 use tokio::net::{UdpSocket, UnixDatagram};
 use tokio::sync::mpsc;
 use tokio_rustls::rustls;
 
-use crate::udp_dispatch::{decode_datagram, encode_register};
+use crate::udp_dispatch::{decode_datagram, encode_register, own_socket};
 
 /// Messages the tunnel queue holds: three full 2880x1800 graphics frames
 /// (the pipeline's in-flight limit) cut into 1600-byte DVC chunks, with room
@@ -108,7 +108,7 @@ fn spawn_on(
     channel.set_nonblocking(true).context("RDP-UDP channel")?;
     let channel = UnixDatagram::from_std(channel).context("RDP-UDP channel")?;
     socket.set_nonblocking(true).context("RDP-UDP socket")?;
-    let socket = Arc::new(UdpSocket::from_std(socket).context("RDP-UDP socket")?);
+    let socket = UdpSocket::from_std(socket).context("RDP-UDP socket")?;
 
     let server_config = rustls::ServerConfig::builder()
         .with_no_client_auth()
@@ -116,8 +116,7 @@ fn spawn_on(
         .context("failed to build rustls ServerConfig for RDP-UDP")?;
 
     tokio::spawn(tunnel_loop(
-        channel,
-        socket,
+        Datagrams::new(channel, socket),
         Arc::new(server_config),
         tunnel_config,
         events,
@@ -125,11 +124,97 @@ fn spawn_on(
     Ok(request)
 }
 
+/// Where the client's datagrams come from, and where answers go.
+///
+/// The supervisor hands them over while it lives. When it goes (a restart of
+/// the service leaves its workers running) the worker reads its client's
+/// datagrams itself, from a socket of its own on the same port. The shared
+/// socket has to close then, tunnel or none: left open it would go on taking
+/// a share of the port's new clients, whom nobody would answer.
+struct Datagrams {
+    origin: Origin,
+    answers: Arc<AnswerSocket>,
+}
+
+enum Origin {
+    Supervisor(UnixDatagram),
+    Own(Arc<UdpSocket>),
+}
+
+impl Datagrams {
+    fn new(channel: UnixDatagram, shared: UdpSocket) -> Self {
+        Self {
+            origin: Origin::Supervisor(channel),
+            answers: Arc::new(AnswerSocket::new(shared)),
+        }
+    }
+
+    fn supervised(&self) -> bool {
+        matches!(self.origin, Origin::Supervisor(_))
+    }
+
+    /// The next datagram and who sent it. `served` is the client this worker
+    /// has, whom it keeps if the supervisor goes. `None`: no more will come.
+    ///
+    /// Cancel safe: nothing is awaited between taking a datagram and
+    /// returning it.
+    async fn next<'buf>(
+        &mut self,
+        served: Option<SocketAddr>,
+        buf: &'buf mut [u8],
+    ) -> Option<(SocketAddr, &'buf [u8])> {
+        let (peer, range) = loop {
+            match &self.origin {
+                Origin::Supervisor(channel) => match channel.recv(buf).await {
+                    Ok(len) if len > 0 => {
+                        if let Some((peer, datagram)) = decode_datagram(&buf[..len]) {
+                            break (peer, len - datagram.len()..len);
+                        }
+                    }
+                    // Zero: the other end is closed. No message is empty.
+                    ended => {
+                        tracing::debug!(?ended, "RDP-UDP: the supervisor is gone");
+                        self.stand_alone(served?)?;
+                    }
+                },
+                Origin::Own(socket) => match socket.recv_from(buf).await {
+                    Ok((len, peer)) => break (peer, 0..len),
+                    // An ICMP error about one datagram sent earlier.
+                    Err(error) => {
+                        tracing::debug!(%error, "RDP-UDP: receive failed");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                },
+            }
+        };
+        Some((peer, &buf[range]))
+    }
+
+    /// Serve `peer` through a socket of our own from now on.
+    fn stand_alone(&mut self, peer: SocketAddr) -> Option<()> {
+        let socket = own_socket(&self.answers.current(), peer).and_then(UdpSocket::from_std);
+        match socket {
+            Ok(socket) => {
+                let socket = Arc::new(socket);
+                self.answers.replace(Arc::clone(&socket));
+                self.origin = Origin::Own(socket);
+                tracing::info!(%peer, "RDP-UDP: the supervisor is gone; the tunnel carries on by itself");
+                Some(())
+            }
+            Err(error) => {
+                // The tunnel closes, which ends the connection, and the
+                // client comes back by itself. Better than a frozen picture.
+                tracing::warn!(%peer, %error, "RDP-UDP: the supervisor is gone and the tunnel cannot go on without it");
+                None
+            }
+        }
+    }
+}
+
 /// Accept the client's tunnel from the datagrams the supervisor hands over,
 /// then carry the session's dynamic channels until it closes.
 async fn tunnel_loop(
-    channel: UnixDatagram,
-    socket: Arc<UdpSocket>,
+    mut datagrams: Datagrams,
     tls_config: Arc<rustls::ServerConfig>,
     tunnel_config: TunnelConfig,
     events: mpsc::UnboundedSender<ironrdp_server::ServerEvent>,
@@ -141,16 +226,9 @@ async fn tunnel_loop(
 
     loop {
         tokio::select! {
-            received = channel.recv(&mut buf) => {
-                let len = match received {
-                    Ok(len) => len,
-                    Err(error) => {
-                        tracing::debug!(%error, "RDP-UDP: supervisor channel closed");
-                        return;
-                    }
-                };
-                let Some((peer, datagram)) = decode_datagram(&buf[..len]) else {
-                    continue;
+            received = datagrams.next(client.as_ref().map(|(served, _)| *served), &mut buf) => {
+                let Some((peer, datagram)) = received else {
+                    return;
                 };
                 match &client {
                     Some((served, queue)) if *served == peer => {
@@ -169,7 +247,7 @@ async fn tunnel_loop(
                             connection_config: Default::default(),
                             accept_timeout: Duration::from_secs(60),
                         };
-                        let port = DatagramPort::dispatched(incoming, Arc::clone(&socket), peer);
+                        let port = DatagramPort::dispatched(incoming, Arc::clone(&datagrams.answers), peer);
                         tracing::debug!(%peer, "RDP-UDP: client SYN; accepting");
                         accepting = Some(Box::pin(accept_udp_dispatched(datagram.to_vec(), port, config)));
                     }
@@ -186,7 +264,7 @@ async fn tunnel_loop(
                         };
                         // Keep feeding the transport its datagrams while the
                         // tunnel runs.
-                        let feeder = tokio::spawn(feed(channel, served, queue));
+                        let feeder = tokio::spawn(feed(datagrams, served, queue));
                         serve_tunnel(transport, &events).await;
                         feeder.abort();
                         return;
@@ -199,6 +277,11 @@ async fn tunnel_loop(
                         // client may try again.
                         tracing::debug!(error = %error_chain(&error), "RDP-UDP accept ended");
                         client = None;
+                        // It would try from a new port, and only a supervisor
+                        // could tell us.
+                        if !datagrams.supervised() {
+                            return;
+                        }
                     }
                 }
             }
@@ -208,15 +291,13 @@ async fn tunnel_loop(
 
 /// Hand the served client's datagrams to its transport until the channel or
 /// the transport goes away.
-async fn feed(channel: UnixDatagram, served: SocketAddr, queue: mpsc::Sender<Vec<u8>>) {
+async fn feed(mut datagrams: Datagrams, served: SocketAddr, queue: mpsc::Sender<Vec<u8>>) {
     let mut buf = vec![0u8; 9100];
-    while let Ok(len) = channel.recv(&mut buf).await {
+    while let Some((peer, datagram)) = datagrams.next(Some(served), &mut buf).await {
         if queue.is_closed() {
             return;
         }
-        if let Some((peer, datagram)) = decode_datagram(&buf[..len])
-            && peer == served
-        {
+        if peer == served {
             // Full: dropped like a full socket buffer would; RDP-UDP
             // retransmits.
             let _ = queue.try_send(datagram.to_vec());
@@ -426,6 +507,101 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         supervisor.join().expect("supervisor thread");
+    }
+
+    /// A supervisor's loop for one worker, until `stop`.
+    fn supervise(
+        mut dispatch: Dispatch,
+        pid: i32,
+        port: std::net::UdpSocket,
+        stop: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                dispatch.read_channel(pid);
+                dispatch.read_socket(0, &port);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+    }
+
+    async fn round_trip(
+        client: &mut ironrdp_rdpeudp_tokio::UdpTransport,
+        to_tunnel: &mpsc::Sender<Vec<u8>>,
+        events: &mut mpsc::UnboundedReceiver<ServerEvent>,
+        text: &[u8],
+    ) {
+        to_tunnel.send(text.to_vec()).await.expect("to the client");
+        let received = tokio::time::timeout(Duration::from_secs(10), client.recv())
+            .await
+            .expect("the server's data in time");
+        assert_eq!(received.as_deref(), Some(text));
+        client.send(text.to_vec()).await.expect("to the worker");
+        let ServerEvent::UdpTunnelData(frame) = next_event(events).await else {
+            panic!("the client's data reaches the worker");
+        };
+        assert_eq!(frame, text);
+    }
+
+    /// Restarting the service leaves its workers running, so their tunnels
+    /// have to run on too, and the next supervisor has to get the port and
+    /// every new client on it.
+    ///
+    /// Regression: the port belonged to the supervisor alone. After a restart
+    /// the running session's picture froze, because nobody read its
+    /// datagrams, and the new supervisor served TCP only, because the old
+    /// workers' copies of the socket still held the port.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tunnel_and_the_port_both_survive_the_supervisor() {
+        for bind in ["127.0.0.1:0", "[::]:0"] {
+            let identity = identity();
+            let mut bind = bind.to_owned();
+            let mut sessions = Vec::new();
+
+            for generation in 0..3 {
+                let port = crate::udp_dispatch::bind_shared(&bind).expect("the port is free for a new supervisor");
+                bind = port.local_addr().expect("address").to_string();
+                let server = SocketAddr::from(([127, 0, 0, 1], port.local_addr().expect("address").port()));
+
+                let mut dispatch = Dispatch::default();
+                let mut spawn_worker = |pid| {
+                    let (ours, theirs) = Dispatch::channel_pair().expect("channel");
+                    dispatch.add_worker(pid, 0, ours);
+                    let (events, received) = mpsc::unbounded_channel();
+                    let request = spawn_on(theirs, port.try_clone().expect("dup"), &identity, events).expect("spawn");
+                    (request, received)
+                };
+                // The second never gets a tunnel; its copy of the socket must
+                // not stay behind on the port.
+                let (request, mut events) = spawn_worker(100);
+                let _idle = spawn_worker(200);
+
+                let stop = Arc::new(AtomicBool::new(false));
+                let supervisor = supervise(dispatch, 100, port, Arc::clone(&stop));
+                let mut client = connect_udp(UdpTransportConfig::new(
+                    server,
+                    "linrdp".to_owned(),
+                    TunnelConfig {
+                        request_id: request.request_id,
+                        security_cookie: request.security_cookie,
+                    },
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("client of supervisor {generation} on {bind}: {error:?}"));
+                let ServerEvent::SoftSyncToUdp { to_tunnel, .. } = next_event(&mut events).await else {
+                    panic!("the worker binds its tunnel to its session");
+                };
+                round_trip(&mut client, &to_tunnel, &mut events, b"supervised").await;
+
+                stop.store(true, Ordering::Relaxed);
+                supervisor.join().expect("supervisor thread");
+                sessions.push((client, to_tunnel, events));
+
+                for (client, to_tunnel, events) in &mut sessions {
+                    round_trip(client, to_tunnel, events, b"on its own").await;
+                }
+            }
+        }
     }
 
     /// MS-RDPEMT 2.2.1.1.1: an encoded auto-detect structure becomes a

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ironrdp_server::{ConnectionHandler, ConnectionInfo, PostConnectionAction, ServerError};
+use ironrdp_server::{ConnectionHandler, ConnectionInfo, ErrorInfo, PostConnectionAction, ServerError};
 use tokio::sync::Mutex as AsyncMutex;
 
 use core::net::SocketAddr;
@@ -71,10 +71,10 @@ impl ConnectionHandler for SessionController {
     /// After credentials are validated: on the first active client, bring
     /// the local session to the remote user (unlock; optionally greeter
     /// switch so the local console shows the login screen instead).
-    fn on_connection_info(&mut self, info: &ConnectionInfo) {
+    fn on_connection_info(&mut self, info: &ConnectionInfo) -> Result<(), ErrorInfo> {
         let before = self.inner.active.fetch_add(1, Ordering::AcqRel);
         if before != 0 {
-            return; // a client is already active — session already usable
+            return Ok(()); // a client is already active — session already usable
         }
         tracing::info!(
             keyboard_layout = info.keyboard_layout,
@@ -99,6 +99,7 @@ impl ConnectionHandler for SessionController {
                 }
             });
         }
+        Ok(())
     }
 
     /// Connection ended: when the last client leaves, lock the session so

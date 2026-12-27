@@ -180,7 +180,7 @@ Wszystkie punkty 🔴 i niemal wszystkie naprawialne 🟡 zostały naprawione (1
 
 Pozostałe otwarte (nie-normatywne lub optymalizacyjne):
 1. SVC wysyłka zawsze chunkiem 1600 — legalne (≤ negocjowanego rozmiaru), ale nie wykorzystuje większych negocjowanych rozmiarów (mniej ramek). Optymalizacja, nie rozbieżność.
-2. Shutdown Denied — ścieżka odmowy nieistnieje, bo serwer zawsze spełnia Shutdown Request (Denied tylko gdy serwer NIE zamierza się zamknąć). Zgodne.
+2. Shutdown Denied — ↩ grudzień 2026: zalogowanemu użytkownikowi serwer odpowiada Shutdown Request Denied (1.3.1.4.1), a mstsc pyta wtedy, czy się rozłączyć. Wcześniej zamykał połączenie bez pytania.
 3. `sound.rs` (stub beep) — syntetyczny timestamp; nieużywany w produkcji (`sound_real.rs` poprawny).
 4. KANA lock z TS_SYNC — bez odpowiednika w X11, pomijany.
 5. ~~Mouse relative — nadal nieobsługiwany (wymaga pointer warp; absolutna mysz domyślnie negocjowana).~~ ↩ 🛠 #21 (X11 i libei).
@@ -290,12 +290,12 @@ Poniżej oryginalne tabele audytowe z werdyktami sprzed napraw (naprawione pozyc
 | 2.2.16.1 | Heartbeat + gating + idle-only | `heartbeat.rs`, `server.rs` | ✅ (biblioteka) |
 | — | heartbeat w aplikacji | nie włączony | ⚪ → 🛠 (main.rs) |
 | 2.2.3.1.1 | Deactivate All shareId=0 | `server.rs` | ✅ |
-| 2.2.2.1/2 | Shutdown Request/Denied | brak ścieżki odmowy | 🟡 (zgodne — serwer zawsze spełnia; dodany log) |
+| 2.2.2.1/2 | Shutdown Request/Denied | brak ścieżki odmowy | 🟡 ↩ 🛠 (Denied po zalogowaniu, 1.3.1.4.1) |
 | 3.3.5.6 | Ultimatum przy rozłączeniu serwera | nigdy niewysyłany | 🟡 → 🛠 (ProviderInitiated, best-effort) |
 | 2.2.5.1.1 | Set Error Info pduSource=0 | `server.rs` | ✅ ↩ 🔴 → 🛠 #11 (bez nagłówków Share Control i Share Data) |
 | 3.3.5.7.1 | Error Info tylko z flagą ERRINFO | bezwarunkowo | 🔴 → 🛠 (gating) |
-| 2.2.4.2/3 + 5.5 | ARC cookies, HMAC-MD5, rotacja | `session_info`, `server.rs` | ✅ ↩ 🟡 → 🛠 #20 (złe cookie odrzucało połączenie zamiast użyć poświadczeń, 3.3.5.3.11) |
-| 3.3.5.4.3 | autoreconnect pomija re-auth | `server.rs` | ✅ |
+| 2.2.4.2/3 + 5.5 | ARC cookies, HMAC-MD5, rotacja | `session_info`, `server.rs` | ✅ ↩ 🟡 → 🛠 #20 (złe cookie odrzucało połączenie zamiast użyć poświadczeń, 3.3.5.3.11) ↩ 🔴 → 🛠 (cookie ginęło z procesem połączenia; teraz `session/reconnect.rs`) |
+| 3.3.5.4.3 | autoreconnect pomija re-auth | `server.rs`, `session/reconnect.rs` | ✅ (biblioteka) ↩ 🛠 (w aplikacji dopiero z trwałym zapisem cookie) |
 | 2.2.15.1 | struktura Initiate MT Request | `multitransport.rs` | ✅ |
 | 2.2.15.1/2 | multitransport PDU po message channel (MUST) | kanał I/O | 🔴 → 🛠 (message channel + fallback) ↩ 🟡 → 🛠 #27 (żądanie w fazie 8, nie po finalizacji) |
 | 3.3.5.8 | gating na zgodę klienta | `server.rs` | ✅ ↩ 🔴 → 🛠 #14 (bez sprawdzenia `SOFTSYNC_TCP_TO_UDP` klienta; czekanie na S_OK) |
@@ -307,3 +307,21 @@ Poniżej oryginalne tabele audytowe z werdyktami sprzed napraw (naprawione pozyc
 - Świadome omity: Standard RDP Security (5.3), ścieżka UDP RDPSND z RC4/SHA-1 (MS-RDPEA 5.1 zaleca VC), orders/glyph/brush/bitmap cache, connect-time autodetect (warstwa PDU gotowa), RemoteFX video-mode.
 - ↩ Runda 2, z zakresem rozszerzonym o DVC, EGFX, mikrofon, UDP i DISP, znalazła 17 kolejnych rozbieżności i kilka błędnych werdyktów rundy 1. Wszystkie naprawiono w #8–#27; patrz „Runda 2".
 - Odnośniki: `docs/microsoft-docs/ms-rdpbcgr.txt`, `docs/microsoft-docs/ms-rdpea.txt` (ekstrakt z docx); w rundzie 2 także `ms-rdpedyc.txt`, `ms-rdpegfx.txt`, `ms-rdpeai.txt`, `ms-rdpemt.txt`, `ms-rdpeudp.txt`, `ms-rdpedisp.txt`.
+
+## Runda 3 (grudzień 2026)
+
+Audyt dwóch niezależnych agentów, z naciskiem na to, co dzieje się między procesami (jedno połączenie to jeden proces), a nie w samym kodowaniu PDU.
+
+| Spec | Rozbieżność | Naprawa |
+|---|---|---|
+| MS-RDPEDISP 3.3.5.2 | Rozmiar żądany w trakcie sesji był cofany do rozmiaru z logowania. | `capture.rs` (`ScreenTarget`) |
+| MS-RDPBCGR 2.2.5.1.1 | Wylogowanie i śmierć pulpitu nie rozłączały klienta. | `session/client.rs` |
+| MS-RDPBCGR 2.2.8.1.1.3.1.1 | Wciśnięte klawisze zostawały po rozłączeniu; synchronizacja blokad działała na ślepo; brak klawiszy multimedialnych i Pause; X1/X2 myszy zamienione na przewijanie. | `keys.rs`, `input.rs`, `wayland/{ei,mutter}.rs` |
+| MS-RDPEUDP 2.1 | Restart usługi zamrażał sesje UDP i zostawiał nowy proces bez portu. | `udp.rs`, `udp_dispatch.rs` |
+| MS-RDPBCGR 2.2.1.3.2, 2.2.1.11.1.1 | Układ klawiatury i skala ekranu klienta były ignorowane. | `session/prefs.rs` (tylko sesje X11) |
+| MS-RDPBCGR 2.2.5.1.1 | Odmowa pulpitu kończyła połączenie bez podania powodu. | `session/router.rs` |
+| MS-RDPBCGR 5.5 | Auto-reconnect cookie ginęło z procesem. | `session/reconnect.rs` |
+| MS-RDPBCGR 1.3.1.4.1 | Shutdown Request zamykał sesję bez pytania. | `server.rs` |
+| MS-RDPBCGR 2.2.10.1 | Klient nie dostawał Save Session Info o zalogowaniu. | `server.rs`, `session/client.rs` |
+
+Świadomie otwarte, faza 2: MS-RDPEFS (dyski), MS-RDPEPC (drukarki), MS-RDPESC (karty), MS-RDPEI (dotyk). W sesjach GNOME układ klawiatury i skala klienta nie są stosowane.

@@ -18,6 +18,7 @@ mod greeter;
 mod gfx;
 mod gfx_display;
 mod input;
+mod keys;
 mod mic;
 mod pam;
 mod sam;
@@ -536,7 +537,7 @@ fn supervisor_main(mut args: pico_args::Arguments) -> anyhow::Result<()> {
     // claiming it is running.
     daemon::write_pid_file();
 
-    supervisor::run(bound, loaded.config.limits)
+    supervisor::run(bound, &loaded.config, loaded.config.limits)
 }
 
 async fn serve() -> anyhow::Result<()> {
@@ -918,6 +919,19 @@ async fn serve() -> anyhow::Result<()> {
         }))
         .build();
 
+    // The session's side of this process speaks to the client through this.
+    session::client::set_connection(server.event_sender().clone());
+
+    // A session can be resumed with an auto-reconnect cookie; a shared console
+    // screen is not one.
+    if multi_session {
+        server.set_auto_reconnect_store(Some(Arc::new(session::reconnect::CookieStore::new(
+            std::path::PathBuf::from(session::runtime_dir::STATE_DIR),
+            display_range,
+            Arc::clone(&pending_identity),
+        ))));
+    }
+
     // Protocol-level network auto-detect (MS-RDPBCGR 2.2.14) and server
     // heartbeat (2.2.16.1): both were implemented in ironrdp-server but never
     // enabled by the binary. Auto-detect feeds the RTT/bandwidth handles the
@@ -984,6 +998,13 @@ async fn serve() -> anyhow::Result<()> {
             None
         }
         (false, ..) => {
+            // Switched off since the supervisor started: its descriptors are
+            // of no use here, and an open copy of the port would keep it.
+            for fd in [udp_channel_fd, udp_socket_fd].into_iter().flatten() {
+                // SAFETY: descriptors the supervisor placed for this process,
+                // which nothing else here owns.
+                unsafe { libc::close(fd) };
+            }
             tracing::info!("features.udp is off; serving TCP-only");
             None
         }
@@ -1216,6 +1237,10 @@ fn prepare_worker_socket(stream: std::net::TcpStream) -> anyhow::Result<std::net
         return Err(std::io::Error::last_os_error()).context("set the handed-over socket close-on-exec");
     }
     stream.set_nonblocking(true).context("set the handed-over socket non-blocking")?;
+    // Pointer moves, key echoes and small updates are each a write of their
+    // own. With Nagle's algorithm on, every one of them waits for the client
+    // to acknowledge the one before.
+    stream.set_nodelay(true).context("set TCP_NODELAY on the handed-over socket")?;
     Ok(stream)
 }
 
@@ -1250,6 +1275,7 @@ mod worker_socket_tests {
         // SAFETY: stream still owns fd.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         assert!(flags >= 0 && flags & libc::O_NONBLOCK != 0);
+        assert!(stream.nodelay().expect("TCP_NODELAY"), "small writes must not wait for an ACK");
         stream.write_all(b"rdp").expect("worker can still write");
         let mut bytes = [0; 3];
         peer.read_exact(&mut bytes).expect("peer receives worker data");

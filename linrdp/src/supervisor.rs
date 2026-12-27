@@ -38,22 +38,38 @@ pub(crate) struct Bound {
 /// Bind the RDP-UDP port of a listener, on the same address as its TCP port
 /// ([MS-RDPEMT] 3.1.1). A failure costs that listener UDP, not the service.
 fn bind_udp(config: &Config, bind: &str) -> Option<std::net::UdpSocket> {
-    let udp = config
-        .effective(bind)
-        .map(|effective| effective.features.udp)
-        .unwrap_or(false);
-    if !udp {
+    if !wants_udp(config, bind) {
         return None;
     }
-    let socket = std::net::UdpSocket::bind(bind).and_then(|socket| {
-        socket.set_nonblocking(true)?;
-        Ok(socket)
-    });
-    match socket {
+    match crate::udp_dispatch::bind_shared(bind) {
         Ok(socket) => Some(socket),
         Err(error) => {
-            tracing::warn!(%bind, %error, "RDP-UDP: cannot bind; this listener serves TCP only");
+            tracing::warn!(%bind, %error, "RDP-UDP: cannot bind; this listener serves TCP only until it can");
             None
+        }
+    }
+}
+
+fn wants_udp(config: &Config, bind: &str) -> bool {
+    config
+        .effective(bind)
+        .map(|effective| effective.features.udp)
+        .unwrap_or(false)
+}
+
+/// How often a listener without its UDP port tries for it again.
+const UDP_RETRY: Duration = Duration::from_secs(5);
+
+/// Try again for the UDP ports that could not be bound at the start: whoever
+/// held one may have gone since. Connections accepted from then on have UDP.
+fn retry_udp(config: &Config, live: &mut [Bound]) {
+    for bound in live {
+        if bound.udp.is_none()
+            && wants_udp(config, &bound.bind)
+            && let Ok(socket) = crate::udp_dispatch::bind_shared(&bound.bind)
+        {
+            tracing::info!(bind = %bound.bind, "RDP-UDP: the port is free now; new connections have UDP");
+            bound.udp = Some(socket);
         }
     }
 }
@@ -208,7 +224,7 @@ impl Workers {
 /// runtime is a footgun — only the calling thread survives in the child, so
 /// any runtime state is poisoned. That constraint is why this is a hand-rolled
 /// poll loop rather than anything built on mio.
-pub(crate) fn run(mut live: Vec<Bound>, limits: Limits) -> anyhow::Result<()> {
+pub(crate) fn run(mut live: Vec<Bound>, config: &Config, limits: Limits) -> anyhow::Result<()> {
     anyhow::ensure!(!live.is_empty(), "no listeners to accept on");
     let mut workers = Workers::new(limits);
     let mut dispatch = crate::udp_dispatch::Dispatch::default();
@@ -247,10 +263,15 @@ pub(crate) fn run(mut live: Vec<Bound>, limits: Limits) -> anyhow::Result<()> {
     // is async-signal-safe.
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
 
+    let mut udp_tried = std::time::Instant::now();
     loop {
         // Before polling, so a worker that exited while we were blocked has
         // already given its share back by the time the next client asks.
         workers.reap(&mut dispatch);
+        if udp_tried.elapsed() >= UDP_RETRY {
+            retry_udp(config, &mut live);
+            udp_tried = std::time::Instant::now();
+        }
 
         // The listeners first (their index is the listener's), then each
         // listener's UDP port, then each worker's UDP channel.
@@ -324,7 +345,8 @@ pub(crate) fn run(mut live: Vec<Bound>, limits: Limits) -> anyhow::Result<()> {
             }
         }
         for &(index, pid) in &channels {
-            if fds[index].revents & libc::POLLIN != 0 {
+            // POLLHUP too: reading is what finds the channel closed.
+            if fds[index].revents != 0 {
                 dispatch.read_channel(pid);
             }
         }

@@ -25,6 +25,8 @@ getrandom = "0.3"
 x11rb = { version = "0.13", features = ["xtest", "randr", "xfixes", "shm", "damage"] }
 # SysV shared memory allocation for MIT-SHM screen grabs (shmget/shmat).
 libc = "0.2"
+# SO_REUSEPORT on the RDP-UDP port, which std cannot set before bind.
+socket2 = { version = "0.6", features = ["all"] }
 ironrdp-rdpsnd = { path = "../crates/ironrdp-rdpsnd" }
 ironrdp-displaycontrol = { path = "../crates/ironrdp-displaycontrol" }
 ironrdp-rdpeai = { path = "../crates/ironrdp-rdpeai" }

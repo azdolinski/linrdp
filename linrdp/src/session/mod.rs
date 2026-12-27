@@ -3,6 +3,7 @@
 //! See `docs/superpowers/specs/2026-09-16-multi-session-design.md`.
 
 pub(crate) mod backends;
+pub(crate) mod client;
 pub(crate) mod detect;
 pub(crate) mod fileagent;
 pub(crate) mod display_alloc;
@@ -11,6 +12,8 @@ pub(crate) mod keeper;
 pub(crate) mod keeper_main;
 pub(crate) mod pam_session;
 pub(crate) mod privilege;
+pub(crate) mod prefs;
+pub(crate) mod reconnect;
 pub(crate) mod registry;
 pub(crate) mod router;
 pub(crate) mod process;
@@ -590,10 +593,12 @@ impl AccountLock {
 /// The lookup and the creation happen under one per-account lock, so a second
 /// connection for the same person either finds the session the first one made
 /// or waits for it — never starts a second.
+///
+/// Without a password only an existing session will do.
 pub(crate) fn attach_or_create(
     base: &Path,
     user: &str,
-    password: &str,
+    password: Option<&str>,
     range: RangeInclusive<u16>,
     size: (u16, u16),
     spec: &KeeperSpec<'_>,
@@ -643,6 +648,9 @@ pub(crate) fn attach_or_create(
         ),
         Attach::None => {}
     }
+    // A reconnect cookie resumes a session. Starting one takes the password,
+    // which PAM needs and the cookie does not carry.
+    let password = password.with_context(|| format!("the session {user} was reconnecting to is over"))?;
     create(base, user, password, range, size, spec, &account)
 }
 

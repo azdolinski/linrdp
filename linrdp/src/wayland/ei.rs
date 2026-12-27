@@ -17,7 +17,10 @@ use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use ironrdp_pdu::input::fast_path::SynchronizeFlags;
 use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler};
+
+use crate::keys::{KEY_CAPSLOCK, KEY_NUMLOCK, KeyAction, KeyDecoder, keysym};
 
 // ---- libei ABI (subset) -----------------------------------------------------
 
@@ -37,6 +40,7 @@ mod abi {
     pub const EI_EVENT_DEVICE_REMOVED: u32 = 6;
     pub const EI_EVENT_DEVICE_PAUSED: u32 = 7;
     pub const EI_EVENT_DEVICE_RESUMED: u32 = 8;
+    pub const EI_EVENT_KEYBOARD_MODIFIERS: u32 = 9;
 
     // enum ei_device_capability
     pub const EI_DEVICE_CAP_POINTER_ABSOLUTE: c_int = 1 << 1;
@@ -50,6 +54,8 @@ mod abi {
     pub const BTN_LEFT: u32 = 0x110;
     pub const BTN_RIGHT: u32 = 0x111;
     pub const BTN_MIDDLE: u32 = 0x112;
+    pub const BTN_SIDE: u32 = 0x113;
+    pub const BTN_EXTRA: u32 = 0x114;
 
     /// Opaque libei types.
     #[repr(C)]
@@ -107,6 +113,8 @@ mod abi {
         unsafe extern "C" fn(device: *mut EiDevice, x: i32, y: i32);
     pub type EiDeviceKeyboardKey =
         unsafe extern "C" fn(device: *mut EiDevice, keycode: u32, is_press: bool);
+    pub type EiEventKeyboardGetXkbModsLocked =
+        unsafe extern "C" fn(event: *mut EiEvent) -> u32;
     pub type EiDeviceTextKeysym =
         unsafe extern "C" fn(device: *mut EiDevice, keysym: u32, is_press: bool);
 }
@@ -142,6 +150,7 @@ struct EiApi {
     ei_device_button_button: EiDeviceButtonButton,
     ei_device_scroll_discrete: EiDeviceScrollDiscrete,
     ei_device_keyboard_key: EiDeviceKeyboardKey,
+    ei_event_keyboard_get_xkb_mods_locked: EiEventKeyboardGetXkbModsLocked,
     /// None on libei < ~1.4 (text device unavailable).
     ei_device_text_keysym: Option<EiDeviceTextKeysym>,
     /// None on libei < ~1.4 (plain `ei_seat_bind_capabilities` still works).
@@ -220,6 +229,7 @@ fn load_ei() -> Result<EiApi, &'static str> {
             ei_device_button_button: sym!("ei_device_button_button"),
             ei_device_scroll_discrete: sym!("ei_device_scroll_discrete"),
             ei_device_keyboard_key: sym!("ei_device_keyboard_key"),
+            ei_event_keyboard_get_xkb_mods_locked: sym!("ei_event_keyboard_get_xkb_mods_locked"),
             ei_device_text_keysym: sym_opt!("ei_device_text_keysym"),
             ei_seat_request_device_with_capabilities: sym_opt!(
                 "ei_seat_request_device_with_capabilities"
@@ -248,6 +258,8 @@ struct EiState {
     pointer: Option<(*mut EiDevice, Option<Region>)>,
     keyboard: Option<*mut EiDevice>,
     text: Option<*mut EiDevice>,
+    /// The compositor's locked modifiers, once it has said.
+    locked_modifiers: Option<u32>,
     disconnected: bool,
 }
 
@@ -261,7 +273,8 @@ pub(crate) struct EiInputHandler {
     stream_size: (u32, u32),
     /// Keys the client holds; released wholesale on SynchronizeEvent (the
     /// same stuck-key protection the X11 path has).
-    pressed_keys: Mutex<HashSet<u32>>,
+    pressed_keys: HashSet<u32>,
+    decoder: KeyDecoder,
     /// Where the pointer is, in stream coordinates: relative motion is
     /// applied to it and sent as absolute motion.
     position: (u32, u32),
@@ -303,6 +316,7 @@ impl EiInputHandler {
                 pointer: None,
                 keyboard: None,
                 text: None,
+                locked_modifiers: None,
                 disconnected: false,
             })));
             let running = Arc::new(AtomicBool::new(true));
@@ -317,7 +331,8 @@ impl EiInputHandler {
             Ok(Self {
                 state,
                 stream_size,
-                pressed_keys: Mutex::new(HashSet::new()),
+                pressed_keys: HashSet::new(),
+                decoder: KeyDecoder::default(),
                 position: (0, 0),
                 running,
             })
@@ -459,6 +474,9 @@ unsafe fn drain_events(state: &mut EiState) {
                         (state.api.ei_device_start_emulating)(device, 1);
                     }
                 }
+                EI_EVENT_KEYBOARD_MODIFIERS => {
+                    state.locked_modifiers = Some((state.api.ei_event_keyboard_get_xkb_mods_locked)(event));
+                }
                 _ => {}
             }
             (state.api.ei_event_unref)(event);
@@ -533,35 +551,25 @@ unsafe fn device_region(state: &EiState, device: *mut EiDevice) -> Option<Region
 
 impl RdpServerInputHandler for EiInputHandler {
     fn keyboard(&mut self, event: KeyboardEvent) {
+        let Some(action) = self.decoder.decode(event) else { return };
         let Ok(mut guard) = self.state.lock() else { return };
         let Some(state) = guard.as_mut() else { return };
         // SAFETY: handler calls are serialized per session; the pump thread
         // shares the same mutex.
         unsafe {
-            match event {
-                KeyboardEvent::Pressed { code, extended } => {
+            match action {
+                KeyAction::Key { evdev, pressed } => {
                     if let Some(device) = state.keyboard {
-                        if let Some(keycode) = evdev_keycode(code, extended) {
-                            if let Ok(mut keys) = self.pressed_keys.lock() {
-                                keys.insert(keycode);
-                            }
-                            (state.api.ei_device_keyboard_key)(device, keycode, true);
-                            (state.api.ei_device_frame)(device, (state.api.ei_now)(state.ei));
+                        if pressed {
+                            self.pressed_keys.insert(evdev);
+                        } else {
+                            self.pressed_keys.remove(&evdev);
                         }
+                        (state.api.ei_device_keyboard_key)(device, evdev, pressed);
+                        (state.api.ei_device_frame)(device, (state.api.ei_now)(state.ei));
                     }
                 }
-                KeyboardEvent::Released { code, extended } => {
-                    if let Some(device) = state.keyboard {
-                        if let Some(keycode) = evdev_keycode(code, extended) {
-                            if let Ok(mut keys) = self.pressed_keys.lock() {
-                                keys.remove(&keycode);
-                            }
-                            (state.api.ei_device_keyboard_key)(device, keycode, false);
-                            (state.api.ei_device_frame)(device, (state.api.ei_now)(state.ei));
-                        }
-                    }
-                }
-                KeyboardEvent::UnicodePressed(code) => {
+                KeyAction::Type(ch) => {
                     let Some(device) = state.text else {
                         tracing::debug!(
                             "unicode input dropped: no EIS text device (libei too old?)"
@@ -571,29 +579,25 @@ impl RdpServerInputHandler for EiInputHandler {
                     let Some(text_keysym) = state.api.ei_device_text_keysym else {
                         return;
                     };
-                    let keysym = unicode_to_keysym(u32::from(code));
-                    if keysym != 0 {
-                        text_keysym(device, keysym, true);
-                        text_keysym(device, keysym, false);
-                        (state.api.ei_device_frame)(device, (state.api.ei_now)(state.ei));
-                    }
+                    let keysym = keysym(ch);
+                    text_keysym(device, keysym, true);
+                    text_keysym(device, keysym, false);
+                    (state.api.ei_device_frame)(device, (state.api.ei_now)(state.ei));
                 }
-                KeyboardEvent::UnicodeReleased(_) => {
-                    // Press+release pair emitted on UnicodePressed.
-                }
-                KeyboardEvent::Synchronize(_) => {
+                KeyAction::Synchronize(want) => {
                     // Release every held key — a lost key-release must not
-                    // leave a key stuck (same protection as the X11 path).
-                    let stuck: Vec<u32> = self
-                        .pressed_keys
-                        .lock()
-                        .map(|mut keys| keys.drain().collect())
-                        .unwrap_or_default();
-                    if let Some(device) = state.keyboard {
-                        for keycode in stuck {
-                            (state.api.ei_device_keyboard_key)(device, keycode, false);
+                    // leave a key stuck (same protection as the X11 path) —
+                    // then press each lock key whose state differs.
+                    let Some(device) = state.keyboard else { return };
+                    for keycode in self.pressed_keys.drain() {
+                        (state.api.ei_device_keyboard_key)(device, keycode, false);
+                    }
+                    (state.api.ei_device_frame)(device, (state.api.ei_now)(state.ei));
+                    for keycode in differing_locks(state.locked_modifiers, want) {
+                        for pressed in [true, false] {
+                            (state.api.ei_device_keyboard_key)(device, keycode, pressed);
+                            (state.api.ei_device_frame)(device, (state.api.ei_now)(state.ei));
                         }
-                        (state.api.ei_device_frame)(device, (state.api.ei_now)(state.ei));
                     }
                 }
             }
@@ -642,6 +646,8 @@ impl RdpServerInputHandler for EiInputHandler {
                         MouseButton::Left => BTN_LEFT,
                         MouseButton::Middle => BTN_MIDDLE,
                         MouseButton::Right => BTN_RIGHT,
+                        MouseButton::X1 => BTN_SIDE,
+                        MouseButton::X2 => BTN_EXTRA,
                         _ => 0,
                     };
                     if b != 0 {
@@ -666,10 +672,24 @@ impl RdpServerInputHandler for EiInputHandler {
     }
 }
 
-/// RDP scancode → evdev keycode via the shared X keycode table (X keycode =
-/// evdev + 8).
-fn evdev_keycode(code: u8, extended: bool) -> Option<u32> {
-    crate::input::keycode_for(code, extended).map(|x_keycode| u32::from(x_keycode) - 8)
+/// The lock keys to press so the locks match `want`. `locked` is the
+/// compositor's XKB locked-modifier mask; while it has not sent one, the
+/// state is unknown and a press could as well break a lock as fix it.
+///
+/// CapsLock is the core Lock modifier; NumLock is Mod2 on every keymap
+/// xkeyboard-config builds. ScrollLock has no modifier there.
+fn differing_locks(locked: Option<u32>, want: SynchronizeFlags) -> Vec<u32> {
+    const LOCK: u32 = 1 << 1;
+    const MOD2: u32 = 1 << 4;
+    let Some(locked) = locked else { return Vec::new() };
+    [
+        (SynchronizeFlags::CAPS_LOCK, LOCK, KEY_CAPSLOCK),
+        (SynchronizeFlags::NUM_LOCK, MOD2, KEY_NUMLOCK),
+    ]
+    .into_iter()
+    .filter(|(flag, bit, _)| want.contains(*flag) != (locked & bit != 0))
+    .map(|(_, _, keycode)| keycode)
+    .collect()
 }
 
 /// `position` moved by `delta`, kept inside a `stream`-sized screen.
@@ -694,18 +714,18 @@ fn map_to_region(x: f64, y: f64, stream: (u32, u32), region: Option<Region>) -> 
     )
 }
 
-/// X keysym encoding: Latin-1 identity, else the Unicode plane base — the
-/// same mapping the X11 TS_UNICODE path uses.
-fn unicode_to_keysym(cp: u32) -> u32 {
-    match cp {
-        0x20..=0x7e => cp,
-        _ => 0x0100_0000 | cp,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::moved_by;
+    use super::{KEY_CAPSLOCK, KEY_NUMLOCK, SynchronizeFlags, differing_locks, moved_by};
+
+    #[test]
+    fn only_locks_that_differ_are_pressed() {
+        let num = SynchronizeFlags::NUM_LOCK;
+        assert!(differing_locks(Some(0x10), num).is_empty());
+        assert_eq!(differing_locks(Some(0), num), [KEY_NUMLOCK]);
+        assert_eq!(differing_locks(Some(0x12), num), [KEY_CAPSLOCK]);
+        assert!(differing_locks(None, num).is_empty(), "unknown: left alone");
+    }
 
     /// A relative event moves from the last position (MS-RDPBCGR
     /// 2.2.8.1.1.3.1.1.7).

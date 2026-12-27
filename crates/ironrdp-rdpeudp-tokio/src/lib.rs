@@ -15,7 +15,7 @@ pub(crate) mod tunnel;
 
 pub use self::error::{DriverError, DriverErrorKind, UdpTransportError, UdpTransportErrorKind};
 pub use self::multitransport::MultitransportBootstrap;
-pub use self::port::DatagramPort;
+pub use self::port::{AnswerSocket, DatagramPort};
 pub use self::transport::{
     UdpAcceptConfig, UdpTlsConfig, UdpTransport, UdpTransportConfig, accept_udp, accept_udp_dispatched, connect_udp,
     cookie_hash, syn_cookie_hash,

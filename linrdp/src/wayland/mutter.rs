@@ -38,12 +38,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use futures_util::StreamExt as _;
+use ironrdp_pdu::input::fast_path::SynchronizeFlags;
 use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler};
 use tokio::sync::mpsc;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream};
 
 use crate::gfx_display::DisplaySourceFactory;
+use crate::keys::{KEY_CAPSLOCK, KEY_NUMLOCK, KeyAction, KeyDecoder, keysym};
 use crate::wayland::compositor::CompositorDesktop;
 use crate::wayland::pipewire::{PwCapture, PwDisplayFactory};
 
@@ -342,6 +344,8 @@ enum InputCall {
     RelativeMotion(f64, f64),
     Button(i32, bool),
     Axis(u32, i32),
+    /// Bring CapsLock and NumLock to the client's state.
+    Locks(SynchronizeFlags),
 }
 
 /// What the Mutter thread is asked to do.
@@ -489,6 +493,7 @@ impl CompositorDesktop for GnomeDesktop {
         Box::new(MutterInput {
             desktop: self,
             pressed: HashSet::new(),
+            decoder: KeyDecoder::default(),
         })
     }
 
@@ -669,8 +674,8 @@ async fn run(
     let _ = ready.send(Ok(desktop));
 
     // Mutter closes the session when the user logs out or the shell restarts.
-    // The connection has nothing left to show then; ending the worker drops
-    // it with the reason in the log, rather than streaming a frozen frame.
+    // The connection has nothing left to show then, so the client is told the
+    // user logged off rather than shown a frozen frame.
     let closed = async {
         watch_closed(&connection, &remote.rd_path).await;
         // Closed by linrdp itself on the way out: the leaving path finishes.
@@ -691,7 +696,7 @@ async fn run(
         () = guard => {}
         () = closed => {
             tracing::warn!(user, "the GNOME session closed the remote-desktop session — ending this connection");
-            std::process::exit(0);
+            crate::session::client::session_over();
         }
     }
 }
@@ -1271,6 +1276,30 @@ async fn send_input(connection: &Connection, remote: &RemoteSession, call: Input
             let (d, p, i, m) = notify("NotifyPointerAxisDiscrete");
             connection.call_method(d, p, i, m, &(axis, steps)).await?;
         }
+        InputCall::Locks(want) => {
+            // Mutter publishes the two locks as properties of the session;
+            // there is none for ScrollLock.
+            for (flag, property, keycode) in [
+                (SynchronizeFlags::CAPS_LOCK, "CapsLockState", KEY_CAPSLOCK),
+                (SynchronizeFlags::NUM_LOCK, "NumLockState", KEY_NUMLOCK),
+            ] {
+                let reply = connection
+                    .call_method(
+                        Some(RD_NAME),
+                        path,
+                        Some("org.freedesktop.DBus.Properties"),
+                        "Get",
+                        &(RD_SESSION_IFACE, property),
+                    )
+                    .await?;
+                let on = bool::try_from(reply.body().deserialize::<zbus::zvariant::Value<'_>>()?)?;
+                if on != want.contains(flag) {
+                    let (d, p, i, m) = notify("NotifyKeyboardKeycode");
+                    connection.call_method(d, p, i, m, &(keycode, true)).await?;
+                    connection.call_method(d, p, i, m, &(keycode, false)).await?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1286,6 +1315,7 @@ struct MutterInput {
     /// Keycodes the client holds down, released on a Synchronize so a lost
     /// release cannot leave a key auto-repeating in somebody's desktop.
     pressed: HashSet<u32>,
+    decoder: KeyDecoder,
 }
 
 fn button_code(button: MouseButton) -> Option<i32> {
@@ -1344,31 +1374,27 @@ impl MutterInput {
 
 impl RdpServerInputHandler for MutterInput {
     fn keyboard(&mut self, event: KeyboardEvent) {
-        match event {
-            KeyboardEvent::Pressed { code, extended } => {
-                if let Some(keycode) = evdev_keycode(code, extended) {
-                    self.pressed.insert(keycode);
-                    Self::send(&self.desktop, InputCall::Keycode(keycode, true));
+        match self.decoder.decode(event) {
+            Some(KeyAction::Key { evdev, pressed }) => {
+                if pressed {
+                    self.pressed.insert(evdev);
+                } else {
+                    self.pressed.remove(&evdev);
                 }
+                Self::send(&self.desktop, InputCall::Keycode(evdev, pressed));
             }
-            KeyboardEvent::Released { code, extended } => {
-                if let Some(keycode) = evdev_keycode(code, extended) {
-                    self.pressed.remove(&keycode);
-                    Self::send(&self.desktop, InputCall::Keycode(keycode, false));
-                }
-            }
-            KeyboardEvent::UnicodePressed(code) => {
-                let keysym = unicode_to_keysym(u32::from(code));
+            Some(KeyAction::Type(ch)) => {
+                let keysym = keysym(ch);
                 Self::send(&self.desktop, InputCall::Keysym(keysym, true));
                 Self::send(&self.desktop, InputCall::Keysym(keysym, false));
             }
-            // The pair was sent on the press.
-            KeyboardEvent::UnicodeReleased(_) => {}
-            KeyboardEvent::Synchronize(_) => {
+            Some(KeyAction::Synchronize(flags)) => {
                 for keycode in self.pressed.drain() {
                     Self::send(&self.desktop, InputCall::Keycode(keycode, false));
                 }
+                Self::send(&self.desktop, InputCall::Locks(flags));
             }
+            None => {}
         }
     }
 
@@ -1392,20 +1418,6 @@ impl RdpServerInputHandler for MutterInput {
             };
             Self::send(&self.desktop, call);
         }
-    }
-}
-
-/// RDP scancode → evdev keycode, through the X11 table (X keycode = evdev + 8).
-fn evdev_keycode(code: u8, extended: bool) -> Option<u32> {
-    crate::input::keycode_for(code, extended).and_then(|x| u32::from(x).checked_sub(8))
-}
-
-/// X keysym for a Unicode code point: Latin-1 is its own keysym, everything
-/// else lives in the Unicode plane — the same mapping the X11 path uses.
-fn unicode_to_keysym(cp: u32) -> u32 {
-    match cp {
-        0x20..=0x7e | 0xa0..=0xff => cp,
-        _ => 0x0100_0000 | cp,
     }
 }
 
@@ -1634,19 +1646,4 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn keys_map_to_evdev_codes() {
-        // 'A' is scancode 0x1E = KEY_A (30); Up is E0 48 = KEY_UP (103).
-        assert_eq!(evdev_keycode(0x1E, false), Some(30));
-        assert_eq!(evdev_keycode(0x48, true), Some(103));
-        // Right Ctrl is E0 1D = KEY_RIGHTCTRL (97).
-        assert_eq!(evdev_keycode(0x1D, true), Some(97));
-    }
-
-    #[test]
-    fn unicode_keysyms_follow_x11() {
-        assert_eq!(unicode_to_keysym(u32::from('a')), 0x61);
-        assert_eq!(unicode_to_keysym(0xF3), 0xF3); // ó is Latin-1
-        assert_eq!(unicode_to_keysym(0x0105), 0x0100_0105); // ą is not
-    }
 }

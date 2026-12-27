@@ -38,15 +38,11 @@ pub(crate) struct X11Display {
     width: u16,
     height: u16,
     display_name: String,
-    /// Fixed desktop size (`session.fixed_size`): the X screen is resized once at
-    /// startup and never per-connection again. Windows RDP works this way —
-    /// the server desktop has one size and clients scale locally — and it
-    /// avoids the post-resize window where a freshly re-layouting desktop
-    /// pushes heavy H.264 immediately after the first paint, which mstsc
-    /// decodes (frame acks flow) but never composes, freezing the picture
-    /// until the client reconnects (when X is already at the right size and
-    /// the session starts settled).
+    /// `session.fixed_size`: the operator pinned one geometry, and clients
+    /// scale it locally. No client ever changes it.
     fixed_size: Option<(u16, u16)>,
+    /// The size the screen is kept at (see [`ScreenTarget`]).
+    target: ScreenTarget,
     /// Frames are held until this instant after any RandR resize: the
     /// desktop (WM layout, wallpaper) churns for a second or two after a
     /// size change, and video pushed during that window is what mstsc
@@ -55,14 +51,56 @@ pub(crate) struct X11Display {
     settle_until: Instant,
 }
 
+/// The size the X screen is held at: `session.fixed_size` if there is one,
+/// otherwise what the client last asked for. `None` while nothing asked —
+/// a shared console screen is left alone.
+///
+/// One value for the display and every grabber made from it. A grabber puts
+/// the screen back when it drifts, so one still holding the size from the
+/// start of the connection undid every resize the client made.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ScreenTarget(Arc<std::sync::Mutex<Option<(u16, u16)>>>);
+
+impl ScreenTarget {
+    fn get(&self) -> Option<(u16, u16)> {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn set(&self, size: Option<(u16, u16)>) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = size;
+    }
+
+    /// The size, settling it first if nothing has: the operator's, or the one
+    /// the client negotiated.
+    fn settle(&self, fixed_size: Option<(u16, u16)>) -> Option<(u16, u16)> {
+        let size = fixed_size.or_else(|| self.get()).or_else(crate::session::gate::client_size);
+        self.set(size);
+        size
+    }
+}
+
 impl X11Display {
     /// Connect to `$DISPLAY` (or `:99`) and take the root window geometry.
     pub(crate) fn connect(fixed_size: Option<(u16, u16)>) -> anyhow::Result<Self> {
+        Self::connect_with(fixed_size, ScreenTarget::default())
+    }
+
+    fn connect_with(fixed_size: Option<(u16, u16)>, target: ScreenTarget) -> anyhow::Result<Self> {
         // Through the gate, never straight from the environment: an armed
         // worker with no bound session must be refused here rather than
         // reaching the shared desktop.
         let display_name = crate::session::gate::display_name()?;
         let (conn, screen_num) = crate::session::gate::connect()?;
+        Self::on(conn, screen_num, display_name, fixed_size, target)
+    }
+
+    fn on(
+        conn: x11rb::rust_connection::RustConnection,
+        screen_num: usize,
+        display_name: String,
+        fixed_size: Option<(u16, u16)>,
+        target: ScreenTarget,
+    ) -> anyhow::Result<Self> {
         let screen = conn.setup().roots.get(screen_num).context("no X screen")?;
         let (width, height) = (screen.width_in_pixels, screen.height_in_pixels);
         let root = screen.root;
@@ -74,15 +112,14 @@ impl X11Display {
             height,
             display_name,
             fixed_size,
+            target,
             settle_until: Instant::now(),
         };
         // Scale the session's screen to what this client negotiated, before
         // any frame goes out: the desktop must be settled (layout done, no
         // churn) by the time the first frames leave. `session.fixed_size` pins a
         // geometry and wins; otherwise the client's own size decides.
-        let target = fixed_size.or_else(crate::session::gate::client_size);
-        display.fixed_size = target;
-        if let Some((w, h)) = target {
+        if let Some((w, h)) = display.target.settle(fixed_size) {
             if w != width || h != height {
                 // A failure here must not cost the user their session: a
                 // desktop created before this machine served 4K has a smaller
@@ -143,7 +180,7 @@ impl X11Display {
             self.height,
             self.display_name.clone(),
         );
-        grabber.set_fixed_size(self.fixed_size);
+        grabber.keep_at(self.target.clone());
         grabber
     }
 
@@ -166,9 +203,10 @@ impl X11Display {
     /// method delegates here so the source factory can call it directly).
     pub(crate) fn request_initial_size_sync(&mut self, client_size: DesktopSize) -> DesktopSize {
         tracing::info!(?client_size, "request_initial_size called");
-        if let Some((w, h)) = self.fixed_size {
-            // Fixed desktop: never adopt a client size, but DO re-assert the
-            // fixed geometry when the X screen drifted (observed spontaneous
+        if let Some((w, h)) = self.target.get() {
+            // The size is settled already — the operator's, or the one this
+            // client negotiated or last resized to — but DO re-assert the
+            // geometry when the X screen drifted (observed spontaneous
             // 2880x1800 → 2880x1680). A surface built from a drifted grab
             // contradicts the negotiated session size and mstsc resets the
             // connection on the next EGFX pipeline re-init. The resize also
@@ -188,7 +226,7 @@ impl X11Display {
                 Err(e) => tracing::warn!(error = format!("{e:#}"), "root geometry query failed"),
             }
             tracing::info!(w, h, client_w = client_size.width, client_h = client_size.height,
-                           "fixed desktop size — client scales locally");
+                           "desktop size already settled");
             return DesktopSize { width: w, height: h };
         }
         // MS-RDPBCGR: the server adopts the negotiated session size. Resize
@@ -224,12 +262,23 @@ impl X11Display {
         let Some(monitor) = layout.primary_monitor() else {
             return;
         };
+        // Either factor out of range discards both.
+        if let (Some(percent), Some(_)) = (monitor.desktop_scale_factor(), monitor.device_scale_factor()) {
+            crate::session::prefs::scale_changed(percent);
+        }
         let (w, h) = (monitor.width() as u16, monitor.height() as u16);
         if w == 0 || h == 0 {
             return;
         }
+        // The target moves before the screen does: a grabber looking between
+        // the two would see a drifted screen and put the old size back.
+        let before = self.target.get();
+        if before.is_some() {
+            self.target.set(Some((w, h)));
+        }
         if let Err(e) = self.resize_screen(w, h) {
             tracing::warn!(error = format!("{e:#}"), requested = ?(w, h), "layout resize failed");
+            self.target.set(before);
             return;
         }
         if let Ok((gw, gh)) = self.query_root_geometry() {
@@ -658,9 +707,8 @@ pub(crate) struct ScreenGrabber {
     damage_retry_at: Option<Instant>,
     /// The next poll grabs unconditionally (first grab, reconnect, resize).
     force_grab: bool,
-    /// Fixed desktop size (`session.fixed_size`): when set, the grabber re-asserts
-    /// this geometry if the X screen drifts (see [`Self::grab`]).
-    fixed_size: Option<(u16, u16)>,
+    /// The size the screen is put back to when it drifts (see [`Self::grab`]).
+    target: ScreenTarget,
     /// Next instant the fixed-size enforcement may query the root geometry.
     next_size_check: Instant,
 }
@@ -689,15 +737,15 @@ impl ScreenGrabber {
             damage_ok: false,
             damage_retry_at: None,
             force_grab: true,
-            fixed_size: None,
+            target: ScreenTarget::default(),
             next_size_check: Instant::now(),
         }
     }
 
-    /// Pin the grabber to a fixed desktop size: the X screen is re-asserted
+    /// Keep the X screen at `target`, now and as it changes: it is put back
     /// whenever it drifts (throttled — see [`Self::grab`]).
-    pub(crate) fn set_fixed_size(&mut self, fixed_size: Option<(u16, u16)>) {
-        self.fixed_size = fixed_size;
+    pub(crate) fn keep_at(&mut self, target: ScreenTarget) {
+        self.target = target;
     }
 
     /// Connect a fresh grabber to `display_name` (blocking). Used at session
@@ -768,14 +816,14 @@ impl ScreenGrabber {
     /// permanently once it is judged unusable. `None` on transient X11
     /// failure (retry next tick).
     fn grab(&mut self) -> Option<(Vec<u8>, u16, u16)> {
-        // Fixed-size enforcement: nothing in linrdp moves the X screen once
-        // the fixed size is applied, yet the screen demonstrably drifts
+        // Size enforcement: linrdp moves the X screen only together with the
+        // target, yet the screen demonstrably drifts
         // (observed 2880x1800 → 2880x1680 with no client asking for it). A
         // surface built from a drifted grab contradicts the negotiated
         // session size, and mstsc resets the connection on the next EGFX
         // pipeline re-init — so re-assert the size here (throttled) before
         // the grab bakes the wrong geometry into a frame.
-        if let Some((fw, fh)) = self.fixed_size {
+        if let Some((fw, fh)) = self.target.get() {
             if Instant::now() >= self.next_size_check {
                 self.next_size_check = Instant::now() + FIXED_SIZE_CHECK_INTERVAL;
                 let (cw, ch) = self.current_geometry();
@@ -1299,6 +1347,9 @@ pub(crate) struct X11DisplayFactory {
     /// already inside. Comparing generations is how the cache learns.
     generation: std::sync::atomic::AtomicU64,
     fixed_size: Option<(u16, u16)>,
+    /// Outlives the cached connection: a client that resized its window at
+    /// the logon screen keeps that size on the desktop behind it.
+    target: ScreenTarget,
 }
 
 impl X11DisplayFactory {
@@ -1306,6 +1357,7 @@ impl X11DisplayFactory {
         let fixed_size = display.fixed_size;
         Self {
             generation: std::sync::atomic::AtomicU64::new(crate::session::gate::generation()),
+            target: display.target.clone(),
             display: std::sync::Mutex::new(Some(display)),
             fixed_size,
         }
@@ -1323,6 +1375,7 @@ impl X11DisplayFactory {
             generation: std::sync::atomic::AtomicU64::new(crate::session::gate::generation()),
             display: std::sync::Mutex::new(None),
             fixed_size,
+            target: ScreenTarget::default(),
         }
     }
 
@@ -1335,7 +1388,7 @@ impl X11DisplayFactory {
             *guard = None;
         }
         if guard.is_none() {
-            match X11Display::connect(self.fixed_size) {
+            match X11Display::connect_with(self.fixed_size, self.target.clone()) {
                 Ok(display) => *guard = Some(display),
                 Err(error) => {
                     tracing::warn!(%error, "X display unavailable");
@@ -1372,7 +1425,8 @@ impl crate::gfx_display::DisplaySourceFactory for X11DisplayFactory {
         let built = self.with_display(|display| X11Source {
             grabber: Some(display.grabber()),
             display_name: display.display_name().to_owned(),
-            fixed_size: display.fixed_size,
+            fixed_size: self.fixed_size,
+            target: self.target.clone(),
             generation: crate::session::gate::generation(),
         });
         // No display yet (unbound worker, or X unreachable): a source with no
@@ -1382,6 +1436,7 @@ impl crate::gfx_display::DisplaySourceFactory for X11DisplayFactory {
             grabber: None,
             display_name: crate::session::gate::display_name().unwrap_or_default(),
             fixed_size: self.fixed_size,
+            target: self.target.clone(),
             generation: crate::session::gate::generation(),
         }))
     }
@@ -1392,6 +1447,7 @@ struct X11Source {
     grabber: Option<ScreenGrabber>,
     display_name: String,
     fixed_size: Option<(u16, u16)>,
+    target: ScreenTarget,
     /// Session-gate generation this grabber was built at. A source is minted
     /// once and then holds its own X connection, so the factory noticing that
     /// the display moved is not enough — without this the logon screen keeps
@@ -1425,7 +1481,8 @@ impl crate::gfx_display::FrameSource for X11Source {
             if let Some(grabber) = self.grabber.as_mut() {
                 // Follow the client's size on the new display too: a desktop
                 // handed over from the logon screen has never been scaled.
-                grabber.set_fixed_size(self.fixed_size.or_else(crate::session::gate::client_size));
+                self.target.settle(self.fixed_size);
+                grabber.keep_at(self.target.clone());
             }
         }
     }
@@ -1442,6 +1499,7 @@ impl crate::gfx_display::FrameSource for X11Source {
 #[cfg(test)]
 mod tests {
     use super::{
+        ScreenTarget, X11Display,
         GRAB_FAILURES_BEFORE_RECONNECT, GRAB_RECONNECT_RETRY_EVERY, GrabFailures, PollKind, TILE, argb_to_rdp_xor,
         compute_tile_damage,
     };
@@ -1464,6 +1522,56 @@ mod tests {
             }
         }
         f
+    }
+
+    /// A private Xvfb whose screen may grow to 1600x1200, or `None` where
+    /// Xvfb is not installed.
+    fn display(fixed_size: Option<(u16, u16)>, client: (u16, u16)) -> Option<(crate::input::tests::Xvfb, X11Display)> {
+        let server = crate::input::tests::Xvfb::start("1600x1200x24")?;
+        let target = ScreenTarget::default();
+        target.set(Some(client));
+        let (conn, screen) = server.connect();
+        let display = X11Display::on(conn, screen, server.name().to_owned(), fixed_size, target).expect("display");
+        Some((server, display))
+    }
+
+    fn layout(width: u32, height: u32) -> ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout {
+        ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout::new_single_primary_monitor(width, height, None, None)
+            .expect("layout")
+    }
+
+    /// Regression: the size the connection started with was stored as a fixed
+    /// one, so every resize of the client's window was ignored, and a grabber
+    /// already running would have put the old size back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_screen_follows_the_client_window_every_time() {
+        let Some((_server, mut display)) = display(None, (1280, 800)) else { return };
+        assert_eq!((display.width(), display.height()), (1280, 800));
+        let mut grabber = display.grabber();
+        for (w, h) in [(1024, 768), (1440, 900), (1600, 1200)] {
+            display.request_layout_sync(layout(w.into(), h.into()));
+            assert_eq!((display.width(), display.height()), (w, h));
+            // Past the throttle, so the grabber does compare the sizes.
+            grabber.next_size_check = std::time::Instant::now();
+            let grab = grabber.poll(true).expect("a frame");
+            assert_eq!((grab.width, grab.height), (w, h));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_size_the_screen_cannot_take_changes_nothing() {
+        let Some((_server, mut display)) = display(None, (1280, 800)) else { return };
+        display.request_layout_sync(layout(3840, 2160));
+        let mut grabber = display.grabber();
+        let grab = grabber.poll(true).expect("a frame");
+        assert_eq!((grab.width, grab.height), (1280, 800));
+    }
+
+    #[test]
+    fn a_pinned_size_ignores_the_client_window() {
+        let Some((_server, mut display)) = display(Some((1024, 768)), (1280, 800)) else { return };
+        display.request_layout_sync(layout(1440, 900));
+        assert_eq!((display.width(), display.height()), (1024, 768));
     }
 
     #[test]

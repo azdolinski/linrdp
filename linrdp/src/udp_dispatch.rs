@@ -21,6 +21,13 @@
 //! failed to bind, its client was offered a tunnel nobody would accept, and
 //! answered E_ABORT. With several clients at once only one could ever have
 //! UDP.
+//!
+//! Workers outlive the supervisor: a restart of the service leaves the running
+//! connections alone. A worker learns of it from its channel ending, closes the
+//! shared socket, and if it has a tunnel carries it on through a socket of its
+//! own, bound to the same port and connected to its client (see `udp`). Linux
+//! prefers a connected socket for its peer's datagrams, so the next
+//! supervisor's socket on that port gets everybody else's.
 
 use core::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::collections::HashMap;
@@ -150,11 +157,61 @@ pub(crate) struct Dispatch {
     channels: HashMap<i32, (UnixDatagram, usize)>,
 }
 
+/// Bind the RDP-UDP port `bind` names, sharing it with the workers of an
+/// earlier supervisor that still serve their clients on it. `SO_REUSEPORT`
+/// admits only sockets of the same user, all of which set it.
+pub(crate) fn bind_shared(bind: &str) -> io::Result<std::net::UdpSocket> {
+    use std::net::ToSocketAddrs as _;
+
+    let mut failure = io::Error::new(io::ErrorKind::InvalidInput, "no address to bind");
+    for address in bind.to_socket_addrs()? {
+        match reuseport_socket(address, None) {
+            Ok(socket) => return Ok(socket),
+            Err(error) => failure = error,
+        }
+    }
+    Err(failure)
+}
+
+/// A socket of a worker's own on the port of `shared`, for `peer` alone.
+pub(crate) fn own_socket(shared: &tokio::net::UdpSocket, peer: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    let address = shared.local_addr()?;
+    let only_v6 = match address {
+        SocketAddr::V4(_) => None,
+        SocketAddr::V6(_) => Some(socket2::SockRef::from(shared).only_v6()?),
+    };
+    let socket = reuseport_socket(address, only_v6)?;
+    socket.connect(peer)?;
+    Ok(socket)
+}
+
+fn reuseport_socket(address: SocketAddr, only_v6: Option<bool>) -> io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let socket = Socket::new(Domain::for_address(address), Type::DGRAM, Some(Protocol::UDP))?;
+    if let Some(only_v6) = only_v6 {
+        socket.set_only_v6(only_v6)?;
+    }
+    socket.set_reuse_port(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    Ok(socket.into())
+}
+
 impl Dispatch {
     /// A channel for a worker about to be forked for `listener`: the
     /// supervisor's end and the worker's.
+    ///
+    /// SOCK_SEQPACKET, not SOCK_DGRAM: both keep message boundaries, but only
+    /// a connection-oriented pair tells one end that the other is gone. On a
+    /// datagram pair a worker waited for ever for a supervisor that had been
+    /// restarted, and its client's session froze.
     pub(crate) fn channel_pair() -> io::Result<(UnixDatagram, UnixDatagram)> {
-        let (ours, theirs) = UnixDatagram::pair()?;
+        let (ours, theirs) = socket2::Socket::pair(socket2::Domain::UNIX, socket2::Type::SEQPACKET, None)?;
+        let (ours, theirs) = (
+            UnixDatagram::from(std::os::fd::OwnedFd::from(ours)),
+            UnixDatagram::from(std::os::fd::OwnedFd::from(theirs)),
+        );
         ours.set_nonblocking(true)?;
         Ok((ours, theirs))
     }
@@ -173,7 +230,7 @@ impl Dispatch {
         self.channels.iter().map(|(pid, (channel, _))| (*pid, channel))
     }
 
-    /// Read what a worker sent: its registration.
+    /// Read what a worker sent: its registration, or that it is done with UDP.
     pub(crate) fn read_channel(&mut self, pid: i32) {
         let Some((channel, listener)) = self.channels.get(&pid) else {
             return;
@@ -182,6 +239,10 @@ impl Dispatch {
         let mut buf = [0u8; 64];
         loop {
             match channel.recv(&mut buf) {
+                // The worker closed its end; it may well live on without a
+                // tunnel. A closed channel stays readable, so it has to leave
+                // the poll set.
+                Ok(0) => break,
                 Ok(len) => match decode_register(&buf[..len]) {
                     Some(hash) => {
                         tracing::debug!(pid, listener, "RDP-UDP: worker registered its multitransport request");
@@ -193,10 +254,11 @@ impl Dispatch {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => {
                     tracing::debug!(pid, %error, "RDP-UDP: worker channel failed");
-                    return;
+                    break;
                 }
             }
         }
+        self.remove_worker(pid);
     }
 
     /// Take every datagram waiting on `socket` (listener `listener`) and hand

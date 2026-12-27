@@ -23,6 +23,35 @@ Releasing is driven by this file: a push to `main` that adds a new
   authenticated connection now wins, as on Windows, and the earlier client is
   disconnected with `ERRINFO_DISCONNECTED_BY_OTHERCONNECTION`. The same holds
   for GNOME sessions and for the shared screen of `session.console`.
+- **Restarting the service no longer freezes sessions that use UDP.** The
+  supervisor alone read the UDP port, so its restart left every running tunnel
+  deaf, and the workers' copies of the socket kept the port from the next
+  supervisor. A worker now carries its tunnel on through a socket of its own,
+  and a listener that could not bind its UDP port keeps trying. Sessions
+  started by an earlier version still freeze once, on the upgrade itself.
+- **Resizing the client window sticks.** The size asked for during a session
+  was put back to the one from the logon two seconds later.
+- **Logging off disconnects the client**, and so does a desktop that dies. The
+  client used to stay on a dead picture.
+- **Automatic reconnection works.** The cookie lived in the process of the
+  connection it was meant to restore. It is now kept on disk, readable by root
+  only, for two hours, and works for an account that may still log on.
+- **Keys no longer stay pressed after a disconnect**, and Caps, Num and Scroll
+  Lock follow the client's real state instead of being toggled blindly.
+- **Side mouse buttons are Back and Forward**, not scrolling. Pause, media and
+  the other extended keys work, and so do characters outside the BMP (emoji).
+- **A refused desktop says why**: the client gets an error code instead of a
+  dropped connection.
+- **Closing the mstsc window asks first**, as with a Windows host: a logged-on
+  session answers the client's shutdown request with a denial.
+- `TCP_NODELAY` is set on client connections, so small updates do not wait.
+
+### Added
+
+- **The client's keyboard layout and display scale are applied** to X11
+  sessions, unless the user chose their own on the desktop. GNOME sessions are
+  left as they are.
+- The client is told of the logon (Save Session Info).
 
 ---
 

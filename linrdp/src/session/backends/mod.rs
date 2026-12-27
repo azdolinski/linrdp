@@ -105,7 +105,9 @@ pub(crate) enum Serves {
 /// binding it may need, so there is one of it.
 pub(crate) struct Login<'a> {
     pub(crate) user: &'a str,
-    pub(crate) password: &'a str,
+    /// `None` for a client that proved itself with an auto-reconnect cookie:
+    /// it gets the session it had, or nothing.
+    pub(crate) password: Option<&'a str>,
     /// The desktop size the client negotiated.
     pub(crate) client_size: (u16, u16),
     /// `session.fixed_size`, when the operator pinned one.
@@ -368,7 +370,7 @@ mod tests {
         let bound = Mutex::new(None);
         let login = Login {
             user: "linrdp-test-no-such-account",
-            password: "",
+            password: Some(""),
             client_size: (1024, 768),
             fixed_size: None,
             state_dir: Path::new("/nonexistent"),

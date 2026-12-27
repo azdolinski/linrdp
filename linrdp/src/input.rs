@@ -2,7 +2,6 @@
 //! into the X11 server via XTEST (x11rb, pure Rust — no external binaries),
 //! so the remote desktop reacts exactly like a local console session.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -13,6 +12,8 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use ironrdp_pdu::input::fast_path::SynchronizeFlags;
 use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler};
 
+use crate::keys::{KEY_CAPSLOCK, KEY_NUMLOCK, KEY_SCROLLLOCK, KeyAction, KeyDecoder, keysym, x_keycode};
+
 // XTEST FakeInput event types (X.Org xtest protocol).
 const FAKE_KEY_PRESS: u8 = 2;
 const FAKE_KEY_RELEASE: u8 = 3;
@@ -22,50 +23,7 @@ const FAKE_MOTION: u8 = 6;
 // XTEST uses a special device id for synthesized input.
 const XTEST_DEVICE_ID: u8 = 0;
 
-// Lock-key keycodes on the evdev/Xvfb layout (XT scancode + 8): CapsLock
-// 0x3A->66, NumLock 0x45->77, ScrollLock 0x46->78.
-const KEYCODE_CAPS_LOCK: u8 = 66;
-const KEYCODE_NUM_LOCK: u8 = 77;
-const KEYCODE_SCROLL_LOCK: u8 = 78;
-
-/// Translate an RDP scancode (XT set 1, MS-RDPBCGR 2.2.8.1.1.3.1.1.1) to an
-/// X keycode on the evdev layout every modern X server uses (X keycode =
-/// Linux input keycode + 8). Non-extended scancodes keep the identity
-/// `scancode + 8` because the Linux main-block keycodes equal set 1
-/// scancodes. Extended (0xE0-prefixed) keys do NOT: the kernel assigned
-/// them dedicated numbers (KEY_LEFT=105 etc.), so they need this table.
-/// The old `+128` offset only fits the pre-evdev "kbd" driver layout.
-pub(crate) fn keycode_for(code: u8, extended: bool) -> Option<u8> {
-    if !extended {
-        return u8::try_from(u16::from(code) + 8).ok();
-    }
-    match code {
-        0x1C => Some(104), // KP_Enter
-        0x1D => Some(105), // Control_R
-        0x35 => Some(106), // KP_Divide
-        0x37 => Some(107), // PrintScreen
-        0x38 => Some(108), // AltGr (Alt_R)
-        0x47 => Some(110), // Home
-        0x48 => Some(111), // Up
-        0x49 => Some(112), // PageUp
-        0x4B => Some(113), // Left
-        0x4D => Some(114), // Right
-        0x4F => Some(115), // End
-        0x50 => Some(116), // Down
-        0x51 => Some(117), // PageDown
-        0x52 => Some(118), // Insert
-        0x53 => Some(119), // Delete
-        0x5B => Some(133), // Super_L
-        0x5C => Some(134), // Super_R
-        0x5D => Some(135), // Menu
-        // Unknown 0xE0-prefixed scancode: keep the legacy +128 offset as a
-        // last resort; on evdev layouts those keycodes are unassigned, so
-        // the event is simply a no-op rather than a wrong key.
-        _ => u8::try_from(u16::from(code) + 8 + 128).ok(),
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct X11InputHandler {
     conn: Arc<x11rb::rust_connection::RustConnection>,
     root: u32,
@@ -74,15 +32,8 @@ pub(crate) struct X11InputHandler {
     /// bound, then pointed at the needed Unicode keysym before each
     /// press/release pair.
     unicode_keycode: Option<u8>,
-    /// Our belief of the X server lock states, tracked so a client
-    /// TS_SYNC_FLAGS event (2.2.8.1.1.3.1.1.5) can toggle the locks toward
-    /// the requested state. Starts all-off, matching a fresh Xvfb.
-    locks: SynchronizeFlags,
-    /// X keycodes the client currently holds down, so a client
-    /// SynchronizeEvent (which resynchronizes keyboard state) can release
-    /// them — a lost key-release must not leave a key stuck down forever
-    /// (the repeating-key symptom KRdp guards against the same way).
-    pressed_keys: HashSet<u8>,
+    /// Turns the client's keyboard events into keys and characters.
+    decoder: KeyDecoder,
     /// Rate limit for reconnect attempts while the X server is down, so a
     /// client streaming mouse moves cannot turn into a log/reconnect storm.
     last_reconnect_attempt: Option<std::time::Instant>,
@@ -93,13 +44,16 @@ impl X11InputHandler {
         // Through the session gate: injecting input into the ambient display
         // would type into another user's desktop.
         let (conn, screen_num) = crate::session::gate::connect()?;
+        Self::on(conn, screen_num)
+    }
+
+    fn on(conn: x11rb::rust_connection::RustConnection, screen_num: usize) -> anyhow::Result<Self> {
         let root = conn.setup().roots.get(screen_num).context("no X screen")?.root;
         let mut handler = Self {
             conn: Arc::new(conn),
             root,
             unicode_keycode: None,
-            locks: SynchronizeFlags::empty(),
-            pressed_keys: HashSet::new(),
+            decoder: KeyDecoder::default(),
             last_reconnect_attempt: None,
         };
         // A previous linrdp process killed while a key was held left that
@@ -171,15 +125,9 @@ impl X11InputHandler {
     }
 
     /// TS_UNICODE (MS-RDPBCGR 2.2.8.1.1.3.1.1.4): remap the scratch keycode
-    /// to the character's keysym and press it. Latin-1 code points use their
-    /// identity keysym; the rest use the Unicode keysym range (0x0100_0000 |
-    /// cp, X11 protocol § "Keysym Encoding").
-    fn send_unicode(&mut self, code: u16) {
-        let Some(ch) = char::from_u32(u32::from(code)) else {
-            return;
-        };
-        let cp = u32::from(ch);
-        let keysym = if (0x20..=0x7e).contains(&cp) { cp } else { 0x0100_0000 | cp };
+    /// to the character's keysym and press it.
+    fn send_unicode(&mut self, ch: char) {
+        let keysym = keysym(ch);
 
         if self.unicode_keycode.is_none() {
             self.unicode_keycode = self.find_free_keycode();
@@ -204,52 +152,90 @@ impl X11InputHandler {
         self.fake_key(keycode, false);
     }
 
-    /// TS_SYNC_FLAGS (2.2.8.1.1.3.1.1.5): the client is resynchronizing its
-    /// keyboard state. Release every key we still believe is held — a lost
-    /// XTEST global reset — FakeInput with keycode 0 releases every key the
-    /// X server currently holds down (button 0 + ButtonPress likewise for
-    /// buttons). This covers presses the per-session tracker cannot know
-    /// about: keys held by a previous linrdp process when it was killed
-    /// (nobody ever sends their release), or held by a session that was
-    /// preempted mid-press — both otherwise repeat in X forever (the
-    /// terminal-scrolling-forever symptom).
+    /// Release every key and button the X server holds down.
+    ///
+    /// The server is asked what is held rather than this connection's own
+    /// record: what has to go includes keys pressed by an earlier linrdp
+    /// process that was killed, or by a connection that dropped mid-press.
+    /// Nobody will ever send their release, and X auto-repeats them forever.
+    ///
+    /// Releasing a key somebody at the machine is physically holding does
+    /// nothing: XTEST has a keyboard and a pointer of its own.
     fn release_all(&mut self) {
-        let keys = self.conn.xtest_fake_input(FAKE_KEY_PRESS, 0, 0, self.root, 0, 0, XTEST_DEVICE_ID);
-        let buttons = self.conn.xtest_fake_input(FAKE_BUTTON_PRESS, 0, 0, self.root, 0, 0, XTEST_DEVICE_ID);
-        if keys.is_ok() && buttons.is_ok() {
-            tracing::debug!("keyboard synchronize: XTEST release-all sent");
-        } else {
-            tracing::debug!("XTEST release-all partially failed (non-fatal)");
+        let held = match self.held() {
+            Ok(held) => held,
+            Err(error) => {
+                tracing::debug!(error = format!("{error:#}"), "cannot ask the X server what is held");
+                return;
+            }
+        };
+        if held.is_empty() {
+            return;
         }
-        self.pressed_keys.clear();
+        tracing::debug!(keys = ?held.keys, buttons = ?held.buttons, "releasing what is held down");
+        for keycode in held.keys {
+            self.send(FAKE_KEY_RELEASE, keycode);
+        }
+        for button in held.buttons {
+            self.send(FAKE_BUTTON_RELEASE, button);
+        }
+        // Until the server has answered, not merely until it is written: the
+        // connection may be closed next, and X drops what it has not read.
+        let _ = x11rb::wrapper::ConnectionExt::sync(self.conn.as_ref());
     }
 
-    /// key-release (network hiccup, client crash mid-press) must not leave a
-    /// key stuck down on the X server — then bring the lock states in line
-    /// with the client's by toggling the corresponding lock keys.
-    fn synchronize(&mut self, want: SynchronizeFlags) {
-        if !self.pressed_keys.is_empty() {
-            tracing::debug!(
-                count = self.pressed_keys.len(),
-                "keyboard synchronize: releasing held key(s)"
-            );
-        }
-        // Global reset first: the client is resynchronizing keyboard state
-        // (session start or focus), which is also the moment keys stuck by
-        // earlier sessions/processes must go.
-        self.release_all();
+    fn held(&self) -> anyhow::Result<Held> {
+        let keys = self.conn.query_keymap()?.reply()?.keys;
+        let pointer = self.conn.query_pointer(self.root)?.reply()?;
+        Ok(Held {
+            keys: held_keycodes(&keys),
+            buttons: held_buttons(u16::from(pointer.mask)),
+        })
+    }
 
-        let toggles = [
-            (want.contains(SynchronizeFlags::CAPS_LOCK), self.locks.contains(SynchronizeFlags::CAPS_LOCK), KEYCODE_CAPS_LOCK, SynchronizeFlags::CAPS_LOCK),
-            (want.contains(SynchronizeFlags::NUM_LOCK), self.locks.contains(SynchronizeFlags::NUM_LOCK), KEYCODE_NUM_LOCK, SynchronizeFlags::NUM_LOCK),
-            (want.contains(SynchronizeFlags::SCROLL_LOCK), self.locks.contains(SynchronizeFlags::SCROLL_LOCK), KEYCODE_SCROLL_LOCK, SynchronizeFlags::SCROLL_LOCK),
-        ];
-        for (desired, current, keycode, flag) in toggles {
-            if desired != current {
-                self.fake_key(keycode, true);
-                self.fake_key(keycode, false);
-                self.locks.toggle(flag);
+    /// TS_SYNC_FLAGS (2.2.8.1.1.3.1.1.5): the client says what its keyboard
+    /// looks like now. Release what is held — a lost key release must not
+    /// leave a key stuck — then press each lock key whose state differs.
+    fn synchronize(&mut self, want: SynchronizeFlags) {
+        self.release_all();
+        let differing = match self.differing_locks(want) {
+            Ok(differing) => differing,
+            // Without the real state a press is as likely to break the lock
+            // as to fix it.
+            Err(error) => {
+                tracing::debug!(error = format!("{error:#}"), "cannot read the lock keys' state; left as they are");
+                return;
             }
+        };
+        for keycode in differing {
+            self.fake_key(keycode, true);
+            self.fake_key(keycode, false);
+        }
+    }
+
+    /// The lock keys whose state in the X server is not the one in `want`.
+    fn differing_locks(&self, want: SynchronizeFlags) -> anyhow::Result<Vec<u8>> {
+        let mask = u16::from(self.conn.query_pointer(self.root)?.reply()?.mask);
+        let modifiers = self.conn.get_modifier_mapping()?.reply()?;
+        let per_modifier = usize::from(modifiers.keycodes_per_modifier());
+        Ok([
+            (SynchronizeFlags::CAPS_LOCK, KEY_CAPSLOCK),
+            (SynchronizeFlags::NUM_LOCK, KEY_NUMLOCK),
+            (SynchronizeFlags::SCROLL_LOCK, KEY_SCROLLLOCK),
+        ]
+        .into_iter()
+        .filter_map(|(flag, evdev)| {
+            let keycode = x_keycode(evdev)?;
+            let bit = lock_modifier(&modifiers.keycodes, per_modifier, keycode)?;
+            (want.contains(flag) != (mask & bit != 0)).then_some(keycode)
+        })
+        .collect())
+    }
+
+    /// One XTEST key or button event, with no retry.
+    fn send(&self, kind: u8, detail: u8) {
+        if let Err(error) = self.conn.xtest_fake_input(kind, detail, 0, self.root, 0, 0, XTEST_DEVICE_ID) {
+            tracing::debug!(%error, kind, detail, "XTEST release failed");
         }
     }
 
@@ -317,25 +303,15 @@ impl X11InputHandler {
 impl RdpServerInputHandler for X11InputHandler {
     fn keyboard(&mut self, event: KeyboardEvent) {
         tracing::debug!(?event, "input: keyboard");
-        match event {
-            KeyboardEvent::Pressed { code, extended } => {
-                if let Some(kc) = keycode_for(code, extended) {
-                    self.pressed_keys.insert(kc);
-                    self.fake_key(kc, true);
+        match self.decoder.decode(event) {
+            Some(KeyAction::Key { evdev, pressed }) => {
+                if let Some(keycode) = x_keycode(evdev) {
+                    self.fake_key(keycode, pressed);
                 }
             }
-            KeyboardEvent::Released { code, extended } => {
-                if let Some(kc) = keycode_for(code, extended) {
-                    self.pressed_keys.remove(&kc);
-                    self.fake_key(kc, false);
-                }
-            }
-            KeyboardEvent::UnicodePressed(code) => self.send_unicode(code),
-            KeyboardEvent::UnicodeReleased(_) => {
-                // send_unicode emits the full press/release pair on the
-                // pressed event; nothing to do on release.
-            }
-            KeyboardEvent::Synchronize(flags) => self.synchronize(flags),
+            Some(KeyAction::Type(ch)) => self.send_unicode(ch),
+            Some(KeyAction::Synchronize(flags)) => self.synchronize(flags),
+            None => {}
         }
         let _ = self.conn.flush();
     }
@@ -346,13 +322,7 @@ impl RdpServerInputHandler for X11InputHandler {
             MouseEvent::Move { x, y } => self.fake_motion(x, y),
             MouseEvent::Button { x, y, button, pressed } => {
                 self.fake_motion(x, y);
-                let b = match button {
-                    MouseButton::Left => 1,
-                    MouseButton::Middle => 2,
-                    MouseButton::Right => 3,
-                    _ => 0,
-                };
-                if b != 0 {
+                if let Some(b) = x_button(button) {
                     self.fake_button(b, pressed);
                 }
             }
@@ -363,13 +333,7 @@ impl RdpServerInputHandler for X11InputHandler {
             MouseEvent::RelMove { x, y } => self.fake_relative_motion(x, y),
             MouseEvent::ButtonRel { x, y, button, pressed } => {
                 self.fake_relative_motion(x, y);
-                let b = match button {
-                    MouseButton::Left => 1,
-                    MouseButton::Middle => 2,
-                    MouseButton::Right => 3,
-                    _ => 0,
-                };
-                if b != 0 {
+                if let Some(b) = x_button(button) {
                     self.fake_button(b, pressed);
                 }
             }
@@ -401,6 +365,66 @@ impl RdpServerInputHandler for X11InputHandler {
     }
 }
 
+impl Drop for X11InputHandler {
+    /// The session outlives this connection: a key held at the moment the
+    /// client vanished would repeat in it until somebody connects again.
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+/// What the X server holds down.
+struct Held {
+    keys: Vec<u8>,
+    buttons: Vec<u8>,
+}
+
+impl Held {
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.buttons.is_empty()
+    }
+}
+
+/// The keycodes set in a QueryKeymap bitmap: byte N holds keycodes 8N to
+/// 8N + 7, lowest bit first.
+fn held_keycodes(bitmap: &[u8; 32]) -> Vec<u8> {
+    (0..=u8::MAX)
+        .filter(|keycode| bitmap[usize::from(keycode / 8)] & (1 << (keycode % 8)) != 0)
+        .collect()
+}
+
+/// The buttons in a KEYBUTMASK: the five core buttons sit above the eight
+/// modifiers.
+fn held_buttons(mask: u16) -> Vec<u8> {
+    (1..=5).filter(|button| mask & (0x80 << button) != 0).collect()
+}
+
+/// The modifier bit `keycode` controls, going by the server's modifier map
+/// (eight rows, Shift to Mod5). `None` when it controls none that locks: a
+/// CapsLock turned into Ctrl has no state to bring in line, and neither has
+/// ScrollLock on most layouts.
+fn lock_modifier(map: &[u8], per_modifier: usize, keycode: u8) -> Option<u16> {
+    if per_modifier == 0 {
+        return None;
+    }
+    let row = map.chunks(per_modifier).position(|row| row.contains(&keycode))?;
+    const SHIFT: usize = 0;
+    const CONTROL: usize = 2;
+    (row != SHIFT && row != CONTROL && row < 8).then(|| 1 << row)
+}
+
+/// X numbers the wheel's directions 4 to 7, so the side buttons come after.
+fn x_button(button: MouseButton) -> Option<u8> {
+    match button {
+        MouseButton::Left => Some(1),
+        MouseButton::Middle => Some(2),
+        MouseButton::Right => Some(3),
+        MouseButton::X1 => Some(8),
+        MouseButton::X2 => Some(9),
+        _ => None,
+    }
+}
+
 /// XTEST FakeInput arguments for a relative MotionNotify: `detail` 1 makes
 /// rootX and rootY a delta, and each fits an INT16.
 fn relative_motion(dx: i32, dy: i32) -> (u8, i16, i16) {
@@ -409,8 +433,8 @@ fn relative_motion(dx: i32, dy: i32) -> (u8, i16, i16) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::keycode_for;
+pub(crate) mod tests {
+    use super::*;
 
     #[test]
     fn a_relative_motion_is_a_delta_that_fits_int16() {
@@ -418,22 +442,143 @@ mod tests {
         assert_eq!(super::relative_motion(i32::MAX, i32::MIN), (1, i16::MAX, i16::MIN));
     }
 
-    // Expected keycodes verified against the live Xvfb keymap (evdev
-    // layout, `xmodmap -pk`): Up=111, Left=113, Right=114, Down=116.
     #[test]
-    fn extended_keys_map_to_evdev_keycodes() {
-        assert_eq!(keycode_for(0x48, true), Some(111)); // Up
-        assert_eq!(keycode_for(0x4B, true), Some(113)); // Left
-        assert_eq!(keycode_for(0x4D, true), Some(114)); // Right
-        assert_eq!(keycode_for(0x50, true), Some(116)); // Down
-        assert_eq!(keycode_for(0x1D, true), Some(105)); // Control_R
-        assert_eq!(keycode_for(0x38, true), Some(108)); // AltGr
-        assert_eq!(keycode_for(0x53, true), Some(119)); // Delete
+    fn held_keys_and_buttons_are_read_from_the_masks() {
+        let mut bitmap = [0u8; 32];
+        bitmap[8] = 0b0000_0001; // Alt_L, keycode 64
+        bitmap[31] = 0b1000_0000;
+        assert_eq!(held_keycodes(&bitmap), [64, 255]);
+        assert_eq!(held_buttons(0x0100 | 0x0400 | 0x0010), [1, 3]);
     }
 
     #[test]
-    fn plain_keys_stay_scancode_plus_eight() {
-        assert_eq!(keycode_for(0x1E, false), Some(38)); // 'a'
-        assert_eq!(keycode_for(0x3A, false), Some(66)); // CapsLock
+    fn a_lock_key_is_found_in_the_modifier_map() {
+        // Two keycodes per modifier: Lock holds 66, Mod2 holds 77, and a
+        // remapped CapsLock would sit in the Control row.
+        let mut map = [0u8; 16];
+        map[2] = 66;
+        map[8] = 77;
+        assert_eq!(lock_modifier(&map, 2, 66), Some(0x02));
+        assert_eq!(lock_modifier(&map, 2, 77), Some(0x10));
+        assert_eq!(lock_modifier(&map, 2, 78), None);
+        map[2] = 0;
+        map[4] = 66;
+        assert_eq!(lock_modifier(&map, 2, 66), None);
+    }
+
+    #[test]
+    fn side_buttons_come_after_the_wheel() {
+        assert_eq!(x_button(MouseButton::X1), Some(8));
+        assert_eq!(x_button(MouseButton::X2), Some(9));
+    }
+
+    /// A private X server with nothing on it, or `None` where Xvfb is not
+    /// installed.
+    pub(crate) struct Xvfb(std::process::Child, String);
+
+    impl Xvfb {
+        pub(crate) fn start(screen: &str) -> Option<Self> {
+            use std::io::BufRead as _;
+            use std::process::{Command, Stdio};
+
+            // The server picks a free display and writes its number to fd 1.
+            let mut child = Command::new("Xvfb")
+                .args(["-displayfd", "1", "-screen", "0", screen, "-nolisten", "tcp"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let mut line = String::new();
+            std::io::BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
+            Some(Self(child, format!(":{}", line.trim())))
+        }
+
+        pub(crate) fn name(&self) -> &str {
+            &self.1
+        }
+
+        pub(crate) fn connect(&self) -> (x11rb::rust_connection::RustConnection, usize) {
+            x11rb::rust_connection::RustConnection::connect(Some(&self.1)).expect("connect")
+        }
+
+        fn handler(&self) -> X11InputHandler {
+            let (conn, screen) = self.connect();
+            X11InputHandler::on(conn, screen).expect("handler")
+        }
+    }
+
+    impl Drop for Xvfb {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn mask(handler: &X11InputHandler) -> u16 {
+        u16::from(handler.conn.query_pointer(handler.root).expect("send").reply().expect("reply").mask)
+    }
+
+    const ALT: u8 = 0x38;
+    const NUM: u16 = 0x10;
+    const CAPS: u16 = 0x02;
+
+    /// Regression: "release everything" was an XTEST event with keycode 0,
+    /// which the X server refuses with BadValue, so nothing was released.
+    #[test]
+    fn what_an_earlier_connection_held_is_released() {
+        let Some(server) = Xvfb::start("640x480x24") else { return };
+        let mut earlier = server.handler();
+        earlier.keyboard(KeyboardEvent::Pressed { code: ALT, extended: false });
+        earlier.mouse(MouseEvent::Button { x: 5, y: 5, button: MouseButton::Left, pressed: true });
+        let held = earlier.held().expect("held");
+        assert_eq!((held.keys, held.buttons), (vec![64], vec![1]));
+
+        // As if its process was killed: nothing of it runs any more.
+        let gone = std::mem::ManuallyDrop::new(earlier);
+        let next = server.handler();
+        assert!(next.held().expect("held").is_empty());
+        drop(std::mem::ManuallyDrop::into_inner(gone));
+    }
+
+    #[test]
+    fn a_connection_that_ends_leaves_nothing_held() {
+        let Some(server) = Xvfb::start("640x480x24") else { return };
+        let watcher = server.handler();
+        let mut client = server.handler();
+        client.keyboard(KeyboardEvent::Pressed { code: ALT, extended: false });
+        // Nothing orders the requests of two connections, so each state is
+        // waited for.
+        let becomes = |empty: bool| {
+            (0..100).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                watcher.held().expect("held").is_empty() == empty
+            })
+        };
+        assert!(becomes(false), "the key is down");
+        drop(client);
+        assert!(becomes(true), "still held: {:?}", watcher.held().expect("held").keys);
+    }
+
+    /// Regression: the toggle went by what this connection believed, which
+    /// started as "off" on every connect and never saw the key itself. A
+    /// reconnect with NumLock on turned it off.
+    #[test]
+    fn locks_follow_the_client_whatever_state_they_are_in() {
+        let Some(server) = Xvfb::start("640x480x24") else { return };
+        let mut first = server.handler();
+        first.keyboard(KeyboardEvent::Synchronize(SynchronizeFlags::NUM_LOCK));
+        assert_eq!(mask(&first) & (NUM | CAPS), NUM);
+        drop(first);
+
+        let mut second = server.handler();
+        second.keyboard(KeyboardEvent::Synchronize(SynchronizeFlags::NUM_LOCK));
+        assert_eq!(mask(&second) & (NUM | CAPS), NUM, "already on: left on");
+
+        // CapsLock pressed as a key, then the client says it is off.
+        second.keyboard(KeyboardEvent::Pressed { code: 0x3A, extended: false });
+        second.keyboard(KeyboardEvent::Released { code: 0x3A, extended: false });
+        assert_eq!(mask(&second) & (NUM | CAPS), NUM | CAPS);
+        second.keyboard(KeyboardEvent::Synchronize(SynchronizeFlags::empty()));
+        assert_eq!(mask(&second) & (NUM | CAPS), 0);
     }
 }

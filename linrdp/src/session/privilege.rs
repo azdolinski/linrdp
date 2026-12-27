@@ -39,6 +39,19 @@ pub(crate) fn lookup_user(name: &str) -> anyhow::Result<UserIds> {
     Ok(UserIds { uid, gid, name: name.to_owned(), home })
 }
 
+/// The name of the account with this uid.
+pub(crate) fn user_name(uid: u32) -> Option<String> {
+    // SAFETY: getpwuid returns a pointer into a static buffer, valid until
+    // the next call; the name is copied out before returning.
+    unsafe {
+        let pw = libc::getpwuid(uid);
+        if pw.is_null() || (*pw).pw_name.is_null() {
+            return None;
+        }
+        CStr::from_ptr((*pw).pw_name).to_str().ok().map(str::to_owned)
+    }
+}
+
 /// Irreversibly become `user`. Verifies each step.
 pub(crate) fn drop_to(user: &UserIds) -> anyhow::Result<()> {
     let c_name = CString::new(user.name.as_str()).context("user name contains a NUL")?;

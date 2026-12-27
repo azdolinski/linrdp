@@ -17,19 +17,43 @@
 
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
-use anyhow::Context as _;
 use std::sync::{Arc, Mutex};
+
+use anyhow::Context as _;
+use ironrdp_server::{ErrorInfo, ProtocolIndependentCode};
+
+use super::prefs::ClientPrefs;
 
 /// The account CredSSP is authenticating, stashed by the credential resolver
 /// for `on_connection_info` to consume once authentication has succeeded.
 #[derive(Default)]
 pub(crate) struct PendingIdentity {
-    inner: Mutex<Option<(String, String)>>,
+    inner: Mutex<Option<Identity>>,
+}
+
+/// A verified account, and the password it was verified with — `None` when it
+/// was an auto-reconnect cookie.
+struct Identity {
+    user: String,
+    password: Option<String>,
 }
 
 impl PendingIdentity {
     pub(crate) fn record(&self, user: &str, password: &str) {
-        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = Some((user.to_owned(), password.to_owned()));
+        self.set(user, Some(password.to_owned()));
+    }
+
+    /// The account an auto-reconnect cookie stands for. The caller verified
+    /// the cookie and the account.
+    pub(crate) fn record_reconnect(&self, user: &str) {
+        self.set(user, None);
+    }
+
+    fn set(&self, user: &str, password: Option<String>) {
+        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = Some(Identity {
+            user: user.to_owned(),
+            password,
+        });
     }
 
     /// Whether an identity was recorded, without consuming it.
@@ -38,10 +62,10 @@ impl PendingIdentity {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .map(|(user, _)| user.clone())
+            .map(|identity| identity.user.clone())
     }
 
-    fn take(&self) -> Option<(String, String)> {
+    fn take(&self) -> Option<Identity> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 }
@@ -67,6 +91,8 @@ pub(crate) struct SessionRouter {
     /// The client asked for the console session (`mstsc /admin`), as its
     /// Client Cluster Data said. Set in `on_connection_info`.
     console_requested: bool,
+    /// How the client wants its desktop to be. Set in `on_connection_info`.
+    prefs: ClientPrefs,
     /// The display this worker bound, so the disconnect path can lock it.
     ///
     /// Shared rather than a `Cell`: the logon screen binds from a thread of
@@ -110,6 +136,7 @@ impl SessionRouter {
             greeter,
             backend,
             console_requested: false,
+            prefs: ClientPrefs::default(),
             bound_display: Arc::new(Mutex::new(None)),
         }
     }
@@ -134,6 +161,7 @@ impl SessionRouter {
         let fixed_size = self.fixed_size;
         let backend = self.backend;
         let console_requested = self.console_requested;
+        let prefs = self.prefs;
         let bound_display = Arc::clone(&self.bound_display);
         std::thread::Builder::new()
             .name("linrdp-greeter".to_owned())
@@ -172,13 +200,17 @@ impl SessionRouter {
                                 fixed_size,
                                 backend,
                                 console_requested,
+                                prefs,
                                 bound_display,
                             },
                             &user,
-                            &password,
+                            Some(&password),
                             client_size,
                         ) {
-                            tracing::error!(error = format!("{error:#}"), "logon screen: could not start the session");
+                            // The form is gone and no desktop follows it, so
+                            // there is nothing left to show.
+                            tracing::error!(error = format!("{:#}", error.why), "logon screen: could not start the session");
+                            crate::session::client::disconnect(error.code);
                         }
                     }
                     Ok(None) => tracing::info!("logon screen: the client went away"),
@@ -189,18 +221,42 @@ impl SessionRouter {
         Ok(())
     }
 
-    /// Resolve or create the session and point this process at it.
-    fn bind_session(&self, client_size: (u16, u16)) -> anyhow::Result<()> {
-        let Some((user, password)) = self.pending.take() else {
-            anyhow::bail!("no authenticated identity recorded — cannot choose a desktop");
+    /// Serve the shared screen the configuration names.
+    ///
+    /// Console mode opens no PAM session and creates no desktop of its own, so
+    /// nothing downstream would ever ask whether this account is still allowed
+    /// in. It has to be asked here or not at all.
+    fn serve_console(&self) -> Result<(), Refusal> {
+        let Some(Identity { user, password }) = self.pending.take() else {
+            return Err(Refusal::not_allowed(anyhow::anyhow!(
+                "no authenticated identity was recorded — refusing rather than serving the shared \
+                 desktop to an unidentified client"
+            )));
         };
-        self.bind_as(&user, &password, client_size)
+        authorize(&user, password.as_deref()).map_err(Refusal::not_allowed)?;
+        crate::session::takeover::claim_console(&self.state_dir)
+            .context("could not take the screen over")
+            .map_err(Refusal::no_desktop)?;
+        // Whose credentials the clipboard's file helper uses. The shared
+        // screen belongs to whoever started it; the login does not, and file
+        // operations follow the login.
+        crate::session::gate::set_console_user(&user);
+        tracing::info!(
+            user,
+            display = %std::env::var("DISPLAY").unwrap_or_default(),
+            "console mode — serving the shared display"
+        );
+        crate::session::client::logged_on(&user, None);
+        Ok(())
     }
 
-    /// Point this worker at `user`'s desktop. The caller has already verified
-    /// them — through CredSSP, through the Client Info PDU, or at the logon
-    /// screen.
-    fn bind_as(&self, user: &str, password: &str, client_size: (u16, u16)) -> anyhow::Result<()> {
+    /// Resolve or create the session and point this process at it.
+    fn bind_session(&self, client_size: (u16, u16)) -> Result<(), Refusal> {
+        let Some(Identity { user, password }) = self.pending.take() else {
+            return Err(Refusal::not_allowed(anyhow::anyhow!(
+                "no authenticated identity recorded — cannot choose a desktop"
+            )));
+        };
         bind_to_desktop(
             &Binding {
                 state_dir: self.state_dir.clone(),
@@ -208,10 +264,11 @@ impl SessionRouter {
                 fixed_size: self.fixed_size,
                 backend: self.backend,
                 console_requested: self.console_requested,
+                prefs: self.prefs,
                 bound_display: Arc::clone(&self.bound_display),
             },
-            user,
-            password,
+            &user,
+            password.as_deref(),
             client_size,
         )
     }
@@ -224,7 +281,43 @@ struct Binding {
     fixed_size: Option<(u16, u16)>,
     backend: crate::session::backends::BackendChoice,
     console_requested: bool,
+    prefs: ClientPrefs,
     bound_display: Arc<Mutex<Option<BoundSession>>>,
+}
+
+/// Why a verified login gets no desktop: what the client is told, and what
+/// the log is.
+#[derive(Debug)]
+struct Refusal {
+    code: ProtocolIndependentCode,
+    why: anyhow::Error,
+}
+
+impl Refusal {
+    /// The account may not use this server ([MS-RDPBCGR] 3.3.5.7.1.1).
+    fn not_allowed(why: anyhow::Error) -> Self {
+        Self {
+            code: ProtocolIndependentCode::ServerInsufficientPrivileges,
+            why,
+        }
+    }
+
+    /// The account may, but there is no desktop to give it.
+    fn no_desktop(why: anyhow::Error) -> Self {
+        Self {
+            code: ProtocolIndependentCode::ServerDeniedConnection,
+            why,
+        }
+    }
+
+    /// Log it and hand the server what to tell the client.
+    ///
+    /// The whole chain goes to the log, not just the outermost context: the
+    /// cause is the only part that says what actually went wrong.
+    fn report(self, what: &str) -> ErrorInfo {
+        tracing::error!(error = format!("{:#}", self.why), "{what}");
+        ErrorInfo::ProtocolIndependentCode(self.code)
+    }
 }
 
 /// The one route from a verified account to its desktop.
@@ -235,15 +328,15 @@ struct Binding {
 fn bind_to_desktop(
     binding: &Binding,
     user: &str,
-    password: &str,
+    password: Option<&str>,
     client_size: (u16, u16),
-) -> anyhow::Result<()> {
+) -> Result<(), Refusal> {
     // The mandatory policy check, before anything of the user's is reachable.
     // NLA verified the password against the copy in linrdp's own SAM, and
     // attaching to a session that is already running opens no PAM session at
     // all — so without this, an account locked or expired since that copy was
     // taken still got its desktop back with the old password.
-    crate::auth::authorize_for_desktop(user, password)?;
+    authorize(user, password).map_err(Refusal::not_allowed)?;
 
     // Which kind of desktop this account gets. Decided per login, not per
     // process: on one machine one account may be logged in to GNOME and the
@@ -263,9 +356,34 @@ fn bind_to_desktop(
         binding.console_requested,
         |case| case.probe(&login),
     )
-    .map_err(|reason| anyhow::anyhow!("no desktop for {user}: {reason}"))?;
+    .map_err(|reason| Refusal::no_desktop(anyhow::anyhow!("no desktop for {user}: {reason}")))?;
     tracing::info!(user, backend = case.describe(), case = case.id(), "desktop case chosen");
-    bind(&login)
+    bind(&login).map_err(Refusal::no_desktop)?;
+
+    // The session linrdp keeps for this account, if that is what it got: the
+    // console's own desktop has no record, and nothing of ours to watch,
+    // resume or set up.
+    let bound = binding.bound_display.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let record = bound.and_then(|bound| crate::session::registry::read_one(&binding.state_dir, bound.display));
+    let logon_id = record
+        .as_ref()
+        .and_then(|_| crate::session::privilege::lookup_user(user).ok())
+        .map(|ids| ids.uid);
+    if let Some(record) = record {
+        crate::session::prefs::apply(&record, binding.prefs);
+        crate::session::client::watch(&binding.state_dir, record, Arc::clone(&binding.bound_display));
+    }
+    crate::session::client::logged_on(user, logon_id);
+    Ok(())
+}
+
+/// The account policy check every route to a desktop makes, for however the
+/// account was verified.
+fn authorize(user: &str, password: Option<&str>) -> anyhow::Result<()> {
+    match password {
+        Some(password) => crate::auth::authorize_for_desktop(user, password),
+        None => crate::auth::authorize_reconnect(user),
+    }
 }
 
 impl ironrdp_server::ConnectionHandler for SessionRouter {
@@ -273,8 +391,20 @@ impl ironrdp_server::ConnectionHandler for SessionRouter {
         self.inner.on_accept(peer)
     }
 
-    fn on_connection_info(&mut self, info: &ironrdp_server::ConnectionInfo) {
+    /// Refusing beats falling back: a user whose session cannot start must not
+    /// silently land on the shared desktop, so every failure here is an `Err`
+    /// and the server closes the connection.
+    fn on_connection_info(&mut self, info: &ironrdp_server::ConnectionInfo) -> Result<(), ErrorInfo> {
         self.console_requested = info.requests_console();
+        self.prefs = ClientPrefs {
+            keyboard_layout: info.keyboard_layout,
+            scale_percent: info.desktop_scale_factor,
+        };
+        tracing::info!(
+            keyboard_layout = format!("{:#010x}", info.keyboard_layout),
+            scale_percent = info.desktop_scale_factor,
+            "client preferences"
+        );
         if let Some(cluster) = &info.client_cluster {
             tracing::info!(
                 flags = format!("{:#x}", cluster.flags.bits()),
@@ -283,61 +413,20 @@ impl ironrdp_server::ConnectionHandler for SessionRouter {
                 "client cluster data"
             );
         }
+        let size = (info.desktop_size.width, info.desktop_size.height);
         if self.console {
-            // Console mode opens no PAM session and creates no desktop of its
-            // own, so nothing downstream would ever ask whether this account
-            // is still allowed in. It has to be asked here or not at all.
-            match self.pending.take() {
-                Some((user, password)) => {
-                    if let Err(error) = crate::auth::authorize_for_desktop(&user, &password) {
-                        tracing::error!(error = format!("{error:#}"), "console mode: refusing this login");
-                        std::process::exit(1);
-                    }
-                    if let Err(error) = crate::session::takeover::claim_console(&self.state_dir) {
-                        tracing::error!(error = format!("{error:#}"), "console mode: could not take the screen over");
-                        std::process::exit(1);
-                    }
-                    // Whose credentials the clipboard's file helper uses. The
-                    // shared screen belongs to whoever started it; the login
-                    // does not, and file operations follow the login.
-                    crate::session::gate::set_console_user(&user);
-                    tracing::info!(
-                        user,
-                        display = %std::env::var("DISPLAY").unwrap_or_default(),
-                        "console mode — serving the shared display"
-                    );
-                }
-                None => {
-                    tracing::error!(
-                        "console mode: no authenticated identity was recorded — refusing rather \
-                         than serving the shared desktop to an unidentified client"
-                    );
-                    std::process::exit(1);
-                }
-            }
-        } else if self.greeter {
-            let size = (info.desktop_size.width, info.desktop_size.height);
+            self.serve_console()
+                .map_err(|refusal| refusal.report("console mode: refusing this login"))?;
+        } else if self.greeter && self.pending.peek().is_none() {
             // A client that already sent credentials the validator verified
-            // does not need to type them again.
-            if self.pending.peek().is_some() {
-                if let Err(error) = self.bind_session(size) {
-                    tracing::error!(error = format!("{error:#}"), "could not bind this connection to a desktop");
-                    std::process::exit(1);
-                }
-            } else if let Err(error) = self.show_greeter(size) {
-                tracing::error!(error = format!("{error:#}"), "could not show the logon screen");
-                std::process::exit(1);
-            }
-        } else if let Err(error) = self.bind_session((info.desktop_size.width, info.desktop_size.height)) {
-            // Refusing beats falling back: a user whose session cannot start
-            // must not silently land on the shared desktop. The worker exits,
-            // which drops the connection with the reason in the log.
-            // The whole chain, not just the outermost context: the cause is
-            // the only part that says what actually went wrong.
-            tracing::error!(error = format!("{error:#}"), "could not bind this connection to a desktop");
-            std::process::exit(1);
+            // does not need to type them again; this one has yet to.
+            self.show_greeter(size)
+                .map_err(|error| Refusal::no_desktop(error).report("could not show the logon screen"))?;
+        } else {
+            self.bind_session(size)
+                .map_err(|refusal| refusal.report("could not bind this connection to a desktop"))?;
         }
-        self.inner.on_connection_info(info);
+        self.inner.on_connection_info(info)
     }
 
     fn on_disconnected(

@@ -37,6 +37,9 @@ pub struct Acceptor {
     message_channel_id: Option<u16>,
     desktop_size: DesktopSize,
     keyboard_layout: u32,
+    desktop_scale_factor: Option<u32>,
+    logon_notify: bool,
+    client_info_username: String,
     keyboard_type: gcc::KeyboardType,
     ime_file_name: String,
     client_cluster: Option<gcc::ClientClusterData>,
@@ -146,6 +149,16 @@ pub struct AcceptorResult {
     /// announce one. Servers can use it to pick a server-side keyboard layout
     /// matching the client without changing any local input state.
     pub keyboard_layout: u32,
+    /// `desktopScaleFactor` of the client's GCC Core Data (2.2.1.3.2), in
+    /// percent: how much larger than 96 dpi the client draws. `None` when the
+    /// client sent none, or one the specification says to ignore.
+    pub desktop_scale_factor: Option<u32>,
+    /// The client set `INFO_LOGONNOTIFY` in its Client Info PDU: it wants the
+    /// name of the user that was logged on (3.3.5.10.1).
+    pub logon_notify: bool,
+    /// The user name in the Client Info PDU, whatever the security protocol.
+    /// It is what the client typed, not an authenticated identity.
+    pub client_info_username: String,
     /// Keyboard type announced by the client in its GCC Client Core Data
     /// (section 2.2.1.3.2, `keyboardType`).
     ///
@@ -237,6 +250,9 @@ impl Acceptor {
             message_channel_id: None,
             desktop_size,
             keyboard_layout: 0,
+            desktop_scale_factor: None,
+            logon_notify: false,
+            client_info_username: String::new(),
             keyboard_type: gcc::KeyboardType(0),
             ime_file_name: String::new(),
             client_cluster: None,
@@ -402,6 +418,9 @@ impl Acceptor {
             message_channel_id: consumed.message_channel_id,
             desktop_size,
             keyboard_layout: consumed.keyboard_layout,
+            desktop_scale_factor: consumed.desktop_scale_factor,
+            logon_notify: consumed.logon_notify,
+            client_info_username: consumed.client_info_username,
             keyboard_type: consumed.keyboard_type,
             ime_file_name: consumed.ime_file_name,
             client_cluster: consumed.client_cluster,
@@ -516,6 +535,9 @@ impl Acceptor {
                 message_channel_id: self.message_channel_id,
                 desktop_size: self.desktop_size,
                 keyboard_layout: self.keyboard_layout,
+                desktop_scale_factor: self.desktop_scale_factor,
+                logon_notify: self.logon_notify,
+                client_info_username: self.client_info_username.clone(),
                 keyboard_type: self.keyboard_type,
                 ime_file_name: self.ime_file_name.clone(),
                 client_cluster: self.client_cluster.clone(),
@@ -533,6 +555,29 @@ impl Acceptor {
                 None
             }
         }
+    }
+}
+
+/// The desktop scale factor, if both factors are ones the server may use:
+/// MS-RDPBCGR 2.2.1.3.2 has either ignored unless the desktop's is 100% to
+/// 500% and the device's is 100%, 140% or 180%.
+fn valid_scale_factor(desktop: Option<u32>, device: Option<u32>) -> Option<u32> {
+    desktop.filter(|desktop| (100..=500).contains(desktop) && matches!(device, Some(100 | 140 | 180)))
+}
+
+#[cfg(test)]
+mod scale_factor_tests {
+    use super::valid_scale_factor;
+
+    #[test]
+    fn either_factor_out_of_range_discards_both() {
+        assert_eq!(valid_scale_factor(Some(150), Some(100)), Some(150));
+        assert_eq!(valid_scale_factor(Some(500), Some(180)), Some(500));
+        assert_eq!(valid_scale_factor(Some(99), Some(100)), None);
+        assert_eq!(valid_scale_factor(Some(501), Some(100)), None);
+        assert_eq!(valid_scale_factor(Some(150), Some(150)), None);
+        assert_eq!(valid_scale_factor(Some(150), None), None);
+        assert_eq!(valid_scale_factor(None, Some(100)), None);
     }
 }
 
@@ -854,6 +899,10 @@ impl Sequence for Acceptor {
                 self.early_capability_flags = early_capability.unwrap_or(gcc::ClientEarlyCapabilityFlags::empty());
                 let client_wants_message_channel = gcc_blocks.message_channel.is_some();
                 self.keyboard_layout = gcc_blocks.core.keyboard_layout;
+                self.desktop_scale_factor = valid_scale_factor(
+                    gcc_blocks.core.optional_data.desktop_scale_factor,
+                    gcc_blocks.core.optional_data.device_scale_factor,
+                );
                 self.keyboard_type = gcc_blocks.core.keyboard_type;
                 self.ime_file_name.clone_from(&gcc_blocks.core.ime_file_name);
                 self.client_cluster.clone_from(&gcc_blocks.cluster);
@@ -1070,6 +1119,11 @@ impl Sequence for Acceptor {
                     "Received Client Info PDU"
                 );
                 self.received_auto_reconnect = auto_reconnect;
+                self.logon_notify = client_info
+                    .client_info
+                    .flags
+                    .contains(rdp::client_info::ClientInfoFlags::LOGON_NOTIFY);
+                self.client_info_username = info_user;
 
                 if !protocol.intersects(SecurityProtocol::HYBRID | SecurityProtocol::HYBRID_EX) {
                     let creds = client_info.client_info.credentials;

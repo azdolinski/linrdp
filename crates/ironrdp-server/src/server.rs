@@ -32,6 +32,7 @@ use ironrdp_pdu::rdp::capability_sets::{
     BitmapCodecs, CapabilitySet, CmdFlags, CodecProperty, EntropyBits, GeneralExtraFlags, LargePointerSupportFlags,
 };
 pub use ironrdp_pdu::rdp::client_info::Credentials;
+use ironrdp_pdu::rdp::client_info::ClientAutoReconnect;
 use ironrdp_pdu::rdp::headers::{ServerDeactivateAll, ShareControlPdu};
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode, ServerSetErrorInfoPdu};
 use ironrdp_pdu::x224::X224;
@@ -155,6 +156,8 @@ pub struct ConnectionInfo {
     pub desktop_size: ironrdp_connector::DesktopSize,
     /// See [`ironrdp_acceptor::AcceptorResult::client_cluster`].
     pub client_cluster: Option<ironrdp_pdu::gcc::ClientClusterData>,
+    /// See [`ironrdp_acceptor::AcceptorResult::desktop_scale_factor`].
+    pub desktop_scale_factor: Option<u32>,
 }
 
 impl ConnectionInfo {
@@ -174,6 +177,7 @@ impl ConnectionInfo {
             ime_file_name,
             desktop_size,
             client_cluster: None,
+            desktop_scale_factor: None,
         }
     }
 
@@ -274,8 +278,14 @@ pub trait ConnectionHandler: Send {
 
     /// Called once per connection, after credential and auto-reconnect
     /// validation succeed and before the session loop starts.
-    fn on_connection_info(&mut self, info: &ConnectionInfo) {
+    ///
+    /// `Err` refuses the connection: the server gives the client that reason
+    /// in a Set Error Info PDU, if it takes one (MS-RDPBCGR 3.3.5.7.1), and
+    /// closes. A user who may not use this server is
+    /// `ERRINFO_SERVER_INSUFFICIENT_PRIVILEGES` (3.3.5.7.1.1).
+    fn on_connection_info(&mut self, info: &ConnectionInfo) -> Result<(), ErrorInfo> {
         let _ = info;
+        Ok(())
     }
 
     /// Called after `run_connection()` completes (successfully or with error).
@@ -291,6 +301,28 @@ pub trait ConnectionHandler: Send {
         let _ = (peer, duration, error);
         PostConnectionAction::Continue
     }
+}
+
+/// Where Server Auto-Reconnect Cookies are kept between connections.
+///
+/// [`RdpServer`] keeps its cookie in memory, which is enough when one server
+/// sees every connection. An embedder that serves each connection from a
+/// process of its own needs the cookie to outlive the process that sent it.
+pub trait AutoReconnectStore: Send + Sync {
+    /// Remember `current` as the cookie that resumes its `logon_id`, and
+    /// `previous` beside it: the client may not have received the new one.
+    /// Every other cookie for that `logon_id` stops working. Called before
+    /// the cookie is sent; on `false` it is not sent at all.
+    fn save(
+        &self,
+        current: &rdp::session_info::ServerAutoReconnect,
+        previous: Option<&rdp::session_info::ServerAutoReconnect>,
+    ) -> bool;
+
+    /// Whether `packet` resumes a logon. On `true` the connection is logged
+    /// on without credentials, so this must check everything an ordinary
+    /// logon would, except the password. Blocking.
+    fn redeem(&self, packet: &ClientAutoReconnect) -> bool;
 }
 
 /// Outcome of a successful [`CredentialValidator::validate`] call.
@@ -974,6 +1006,54 @@ pub struct RdpServer {
     /// Tracks whether the current cookie has reached a client. Subsequent
     /// connections and hourly updates replace it with a new random.
     auto_reconnect_sent: bool,
+    /// See [`AutoReconnectStore`].
+    auto_reconnect_store: Option<Arc<dyn AutoReconnectStore>>,
+    /// Whether a user is logged on, per [`ServerEvent::LoggedOn`].
+    logged_on: bool,
+    /// What the current client said about logon notifications.
+    logon_preferences: LogonPreferences,
+}
+
+/// What decides the form of a logon notification (MS-RDPBCGR 3.3.5.10.1).
+#[derive(Debug, Default, Clone)]
+struct LogonPreferences {
+    /// `INFO_LOGONNOTIFY` in the Client Info PDU.
+    notify: bool,
+    /// The user name in the Client Info PDU.
+    username: String,
+    /// `LONG_CREDENTIALS_SUPPORTED` in the General Capability Set.
+    long_credentials: bool,
+}
+
+/// The Save Session Info PDU that says `user` is logged on.
+///
+/// The name goes to a client that asked for it, and to one whose user ended up
+/// under another name than it sent; any other gets the plain notification.
+fn logon_notification(user: &str, preferences: &LogonPreferences) -> rdp::session_info::SaveSessionInfoPdu {
+    use rdp::session_info::{InfoData, InfoType, LogonInfo, LogonInfoVersion1, LogonInfoVersion2, SaveSessionInfoPdu};
+
+    if !preferences.notify && preferences.username == user {
+        return SaveSessionInfoPdu {
+            info_type: InfoType::PlainNotify,
+            info_data: InfoData::PlainNotify,
+        };
+    }
+    let logon_info = LogonInfo {
+        session_id: 0,
+        user_name: user.to_owned(),
+        domain_name: String::new(),
+    };
+    if preferences.long_credentials {
+        SaveSessionInfoPdu {
+            info_type: InfoType::LogonLong,
+            info_data: InfoData::LogonInfoV2(LogonInfoVersion2 { logon_info }),
+        }
+    } else {
+        SaveSessionInfoPdu {
+            info_type: InfoType::Logon,
+            info_data: InfoData::LogonInfoV1(LogonInfoVersion1 { logon_info }),
+        }
+    }
 }
 
 /// Cloneable handle for updating the Server Auto-Reconnect Cookie while
@@ -1051,6 +1131,16 @@ pub enum ServerEvent {
     /// Disconnect the active client with a `ServerSetErrorInfoPdu` carrying
     /// the given reason. See [`ErrorInfoDisconnectHandle::disconnect`].
     Disconnect(ErrorInfo),
+    /// `user` is logged on and the client sees their desktop.
+    ///
+    /// The client is told (MS-RDPBCGR 3.3.5.10.1), and from here on its
+    /// Shutdown Request is denied (3.3.5.4.1) — the user's session is not the
+    /// client's window. With an [`AutoReconnectStore`], `logon_id` is what a
+    /// Server Auto-Reconnect Cookie sent now will resume.
+    LoggedOn {
+        user: String,
+        logon_id: Option<u32>,
+    },
     Clipboard(ClipboardMessage),
     Rdpsnd(RdpsndServerMessage),
     Rdpdr(RdpdrServerMessage),
@@ -1124,6 +1214,10 @@ impl fmt::Debug for ServerEvent {
             Self::Quit(reason) => f.debug_tuple("Quit").field(reason).finish(),
             Self::EvictedByOtherConnection => f.write_str("EvictedByOtherConnection"),
             Self::Disconnect(error) => f.debug_tuple("Disconnect").field(error).finish(),
+            Self::LoggedOn { logon_id, .. } => f
+                .debug_struct("LoggedOn")
+                .field("logon_id", logon_id)
+                .finish_non_exhaustive(),
             Self::Clipboard(..) => f.write_str("Clipboard(..)"),
             Self::Rdpsnd(..) => f.write_str("Rdpsnd(..)"),
             Self::Rdpdr(..) => f.write_str("Rdpdr(..)"),
@@ -1177,6 +1271,15 @@ enum PreemptRace {
     Ended(ServerResult<()>),
     Accepted(std::io::Result<(TcpStream, SocketAddr)>),
     Probed(Option<(Box<NegotiatedCandidate>, SocketAddr)>),
+}
+
+/// What a PDU on the I/O channel asks of the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IoChannelOutcome {
+    Continue,
+    Disconnect,
+    /// Answer with a Shutdown Request Denied PDU and go on.
+    DenyShutdown,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1771,6 +1874,9 @@ impl RdpServer {
             auto_reconnect_cookie: None,
             previous_auto_reconnect_cookie: None,
             auto_reconnect_sent: false,
+            auto_reconnect_store: None,
+            logged_on: false,
+            logon_preferences: LogonPreferences::default(),
         }
     }
 
@@ -1837,6 +1943,12 @@ impl RdpServer {
         self.auto_reconnect_sent = false;
     }
 
+    /// Keep auto-reconnect cookies in `store`. The cookie itself is then made
+    /// when [`ServerEvent::LoggedOn`] names a logon id.
+    pub fn set_auto_reconnect_store(&mut self, store: Option<Arc<dyn AutoReconnectStore>>) {
+        self.auto_reconnect_store = store;
+    }
+
     /// Returns a handle for replacing the cookie while [`Self::run`] owns this
     /// server.
     pub fn auto_reconnect_cookie_handle(&self) -> AutoReconnectCookieHandle {
@@ -1854,9 +1966,11 @@ impl RdpServer {
     }
 
     fn supports_auto_reconnect(&self) -> bool {
+        // Every one of these is Enhanced RDP Security, where the client random
+        // the verifier is computed over is all zeroes (5.5).
         matches!(
             &self.opts.security,
-            RdpServerSecurity::Tls(_) | RdpServerSecurity::Hybrid(_)
+            RdpServerSecurity::Tls(_) | RdpServerSecurity::Hybrid(_) | RdpServerSecurity::HybridOrTls(_)
         )
     }
 
@@ -1964,6 +2078,26 @@ impl RdpServer {
         Ok(())
     }
 
+    /// Send `cookie` as the current one, saving it first where it is kept.
+    async fn issue_auto_reconnect_cookie(
+        &mut self,
+        cookie: rdp::session_info::ServerAutoReconnect,
+        writer: &mut impl FramedWrite,
+        io_channel_id: u16,
+        user_channel_id: u16,
+    ) -> ServerResult<()> {
+        if let Some(store) = &self.auto_reconnect_store {
+            let previous = self.auto_reconnect_cookie.as_ref().filter(|_| self.auto_reconnect_sent);
+            if !store.save(&cookie, previous) {
+                warn!("the auto-reconnect cookie could not be saved; not sending it");
+                return Ok(());
+            }
+        }
+        Self::send_auto_reconnect_cookie(cookie.clone(), writer, io_channel_id, user_channel_id).await?;
+        self.commit_auto_reconnect_rotation(cookie);
+        Ok(())
+    }
+
     async fn send_next_auto_reconnect_cookie(
         &mut self,
         writer: &mut impl FramedWrite,
@@ -1974,10 +2108,8 @@ impl RdpServer {
             return Ok(());
         };
 
-        Self::send_auto_reconnect_cookie(cookie.clone(), writer, io_channel_id, user_channel_id).await?;
-        self.commit_auto_reconnect_rotation(cookie);
-
-        Ok(())
+        self.issue_auto_reconnect_cookie(cookie, writer, io_channel_id, user_channel_id)
+            .await
     }
 
     async fn rotate_auto_reconnect_cookie(
@@ -1995,10 +2127,8 @@ impl RdpServer {
         };
         let cookie = Self::generate_auto_reconnect_cookie(cookie.logon_id);
 
-        Self::send_auto_reconnect_cookie(cookie.clone(), writer, io_channel_id, user_channel_id).await?;
-        self.commit_auto_reconnect_rotation(cookie);
-
-        Ok(())
+        self.issue_auto_reconnect_cookie(cookie, writer, io_channel_id, user_channel_id)
+            .await
     }
 
     async fn update_auto_reconnect_cookie(
@@ -3425,6 +3555,25 @@ impl RdpServer {
                     self.update_auto_reconnect_cookie(cookie, writer, io_channel_id, user_channel_id)
                         .await?;
                 }
+                ServerEvent::LoggedOn { user, logon_id } => {
+                    self.logged_on = true;
+                    let pdu = rdp::headers::ShareDataPdu::SaveSessionInfo(logon_notification(
+                        &user,
+                        &self.logon_preferences,
+                    ));
+                    let data = encode_share_data_pdu(pdu, user_channel_id, io_channel_id)?;
+                    writer
+                        .write_all(&data)
+                        .await
+                        .map_err(|e| ServerError::io("send logon notification", e))?;
+                    if let Some(logon_id) = logon_id
+                        && self.auto_reconnect_store.is_some()
+                    {
+                        self.set_auto_reconnect_cookie(Some(Self::generate_auto_reconnect_cookie(logon_id)));
+                        self.send_next_auto_reconnect_cookie(writer, io_channel_id, user_channel_id)
+                            .await?;
+                    }
+                }
                 ServerEvent::Rdpsnd(s) => {
                     let Some(rdpsnd) = self.get_svc_processor::<RdpsndServer>() else {
                         warn!("No rdpsnd channel, dropping event");
@@ -4234,7 +4383,29 @@ impl RdpServer {
         // credentials supplied in the Client Info PDU SHOULD be used" (5.5,
         // step 6). A cookie that does not verify makes this an ordinary logon,
         // with every check an ordinary logon gets.
+        if !result.reactivation {
+            self.logged_on = false;
+        }
+        self.logon_preferences = LogonPreferences {
+            notify: result.logon_notify,
+            username: result.client_info_username.clone(),
+            long_credentials: result.capabilities.iter().any(|capability| {
+                matches!(capability, CapabilitySet::General(general)
+                    if general.extra_flags.contains(GeneralExtraFlags::LONG_CREDENTIALS_SUPPORTED))
+            }),
+        };
+
+        let redeemed = match (self.auto_reconnect_store.clone(), result.auto_reconnect.clone()) {
+            (Some(store), Some(packet)) if self.supports_auto_reconnect() => {
+                task::spawn_blocking(move || store.redeem(&packet)).await.unwrap_or(false)
+            }
+            _ => false,
+        };
         let is_auto_reconnect = match result.auto_reconnect.as_ref() {
+            Some(_) if redeemed => {
+                info!("Auto-reconnect cookie accepted");
+                true
+            }
             Some(reconnect) if self.verify_auto_reconnect_cookie(reconnect) => {
                 debug!("Auto-reconnect cookie validation accepted");
                 true
@@ -4258,9 +4429,9 @@ impl RdpServer {
                     }
                     Ok(CredentialDecision::Reject) => {
                         warn!("Credential validation rejected");
-                        send_access_denied(
+                        send_refusal(
+                            SERVER_DENIED,
                             result.io_channel_id,
-                            result.user_channel_id,
                             client_supports_errinfo,
                             writer,
                         )
@@ -4269,9 +4440,9 @@ impl RdpServer {
                     }
                     Err(e) => {
                         error!(error = %e, "Credential validator backend error");
-                        send_access_denied(
+                        send_refusal(
+                            SERVER_DENIED,
                             result.io_channel_id,
-                            result.user_channel_id,
                             client_supports_errinfo,
                             writer,
                         )
@@ -4287,13 +4458,19 @@ impl RdpServer {
         if !result.reactivation
             && let Some(ref mut handler) = self.connection_handler
         {
-            handler.on_connection_info(&ConnectionInfo {
+            let decision = handler.on_connection_info(&ConnectionInfo {
                 keyboard_layout: result.keyboard_layout,
                 keyboard_type: result.keyboard_type,
                 ime_file_name: result.ime_file_name.clone(),
                 desktop_size: result.desktop_size,
                 client_cluster: result.client_cluster.clone(),
+                desktop_scale_factor: result.desktop_scale_factor,
             });
+            if let Err(reason) = decision {
+                warn!(?reason, "the connection handler refused this connection");
+                send_refusal(reason, result.io_channel_id, client_supports_errinfo, writer).await?;
+                return Err(ServerError::reason("connection handler", "refused the connection"));
+            }
         }
 
         if !result.input_events.is_empty() {
@@ -4652,7 +4829,7 @@ impl RdpServer {
         }
     }
 
-    async fn handle_io_channel_data(&mut self, data: SendDataRequest<'_>) -> ServerResult<bool> {
+    async fn handle_io_channel_data(&mut self, data: SendDataRequest<'_>) -> ServerResult<IoChannelOutcome> {
         // Defensive fallback: per MS-RDPBCGR 2.2.15.2 the client's Initiate
         // Multitransport Response arrives on the MCS message channel (handled
         // in `handle_message_channel_data`), but tolerate non-conforming
@@ -4678,11 +4855,11 @@ impl RdpServer {
                                         "Received Multitransport Response"
                                     );
                                     self.on_multitransport_response(pdu.request_id, pdu.hr_response);
-                                    return Ok(false);
+                                    return Ok(IoChannelOutcome::Continue);
                                 }
                                 Err(e) => {
                                     warn!(error = format!("{e:#}"), "Malformed Multitransport Response; ignoring");
-                                    return Ok(false);
+                                    return Ok(IoChannelOutcome::Continue);
                                 }
                             }
                         }
@@ -4700,13 +4877,18 @@ impl RdpServer {
                 }
 
                 rdp::headers::ShareDataPdu::ShutdownRequest => {
-                    // MS-RDPBCGR 2.2.2.1/3.3.5.4.1: the client asked the
-                    // server to shut down; comply (end the session) and
-                    // remember it was client-initiated so the teardown does
-                    // not send a redundant Ultimatum back.
+                    // MS-RDPBCGR 3.3.5.4.1: with a user logged on the request
+                    // MUST be denied. The client then asks its user whether to
+                    // disconnect, and disconnects by itself. Without one, the
+                    // connection is closed; it was the client's wish, so the
+                    // teardown sends no Ultimatum back.
+                    if self.logged_on {
+                        debug!("client Shutdown Request denied: a user is logged on");
+                        return Ok(IoChannelOutcome::DenyShutdown);
+                    }
                     debug!("client Shutdown Request — ending the session");
                     self.client_initiated_disconnect = true;
-                    return Ok(true);
+                    return Ok(IoChannelOutcome::Disconnect);
                 }
 
                 // Client requests the server stop or resume sending display
@@ -4769,7 +4951,7 @@ impl RdpServer {
             }
         }
 
-        Ok(false)
+        Ok(IoChannelOutcome::Continue)
     }
 
     /// Hand the areas the client wants drawn again to the display handler.
@@ -4879,7 +5061,22 @@ impl RdpServer {
                 if data.channel_id == io_channel_id {
                     let result = self.handle_io_channel_data(data).await;
                     self.resume_soft_sync(writer).await?;
-                    return result;
+                    return match result? {
+                        IoChannelOutcome::Continue => Ok(false),
+                        IoChannelOutcome::Disconnect => Ok(true),
+                        IoChannelOutcome::DenyShutdown => {
+                            let denied = encode_share_data_pdu(
+                                rdp::headers::ShareDataPdu::ShutdownDenied,
+                                user_channel_id,
+                                io_channel_id,
+                            )?;
+                            writer
+                                .write_all(&denied)
+                                .await
+                                .map_err(|e| ServerError::io("send shutdown request denied", e))?;
+                            Ok(false)
+                        }
+                    };
                 }
 
                 if message_channel_id == Some(data.channel_id) {
@@ -5583,8 +5780,6 @@ fn encode_share_data_pdu(
 mod auto_reconnect_tests {
     use core::sync::atomic::AtomicUsize;
 
-    use ironrdp_pdu::rdp::client_info::ClientAutoReconnect;
-
     use super::*;
 
     /// Counts its calls and refuses everyone.
@@ -5629,6 +5824,9 @@ mod auto_reconnect_tests {
                 height: 768,
             },
             keyboard_layout: 0,
+            desktop_scale_factor: None,
+            logon_notify: false,
+            client_info_username: String::new(),
             keyboard_type: ironrdp_pdu::gcc::KeyboardType::IBM_ENHANCED,
             ime_file_name: String::new(),
             client_cluster: None,
@@ -5693,15 +5891,17 @@ async fn deactivate_all(io_channel_id: u16, writer: &mut impl FramedWrite) -> Se
     Ok(())
 }
 
-/// Send a `ServerSetErrorInfoPdu(ServerDeniedConnection)` to the client, then return.
+/// The reason for a refusal that says nothing more: the credentials were not
+/// accepted. The acceptor's exact-match denial gives the same one.
+const SERVER_DENIED: ErrorInfo = ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::ServerDeniedConnection);
+
+/// Tell the client why its connection is refused, in a Set Error Info PDU.
 ///
-/// Used to deny a connection after credential validation rejects it, mirroring the
-/// acceptor's exact-match denial so both paths refuse the same spec-defined way.
 /// `client_supports_errinfo` gates the PDU on RNS_UD_CS_SUPPORT_ERRINFO_PDU
 /// (MS-RDPBCGR 3.3.5.7.1: MUST NOT send it to clients that did not announce it).
-async fn send_access_denied(
+async fn send_refusal(
+    reason: ErrorInfo,
     io_channel_id: u16,
-    user_channel_id: u16,
     client_supports_errinfo: bool,
     writer: &mut impl FramedWrite,
 ) -> ServerResult<()> {
@@ -5709,7 +5909,7 @@ async fn send_access_denied(
         debug!("client did not announce SUPPORT_ERRINFO_PDU; denying the connection without a reason PDU");
         return Ok(());
     }
-    let msg = encode_access_denied(io_channel_id)?;
+    let msg = encode_refusal(reason, io_channel_id)?;
     writer
         .write_all(&msg)
         .await
@@ -5717,18 +5917,15 @@ async fn send_access_denied(
     Ok(())
 }
 
-/// The Set Error Info PDU that refuses a connection with
-/// `ERRINFO_SERVER_DENIED_CONNECTION`.
+/// The Set Error Info PDU that refuses a connection with `reason`.
 ///
 /// MS-RDPBCGR 2.2.5.1.1: TS_SET_ERROR_INFO_PDU is a Share Data Header with
 /// `pduType2` = PDUTYPE2_SET_ERROR_INFO_PDU followed by the error value, and
 /// its `pduSource` MUST be 0. The bare four-byte `errorInfo` this used to send
 /// on its own was not a PDU the client could parse, so a refused login read
 /// as a protocol error instead of "access denied".
-fn encode_access_denied(io_channel_id: u16) -> ServerResult<Vec<u8>> {
-    let pdu = rdp::headers::ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(
-        ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::ServerDeniedConnection),
-    ));
+fn encode_refusal(reason: ErrorInfo, io_channel_id: u16) -> ServerResult<Vec<u8>> {
+    let pdu = rdp::headers::ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(reason));
     encode_share_data_pdu(pdu, 0, io_channel_id)
 }
 
@@ -5951,7 +6148,7 @@ mod preempt_tests {
     /// ERRINFO_SERVER_DENIED_CONNECTION, not the bare error value.
     #[test]
     fn a_refused_login_is_a_share_data_pdu_with_the_denied_code() {
-        let bytes = encode_access_denied(1003).expect("encode access denied");
+        let bytes = encode_refusal(SERVER_DENIED, 1003).expect("encode access denied");
 
         let x224: X224<mcs::McsMessage<'_>> = decode(&bytes).expect("decode X.224/MCS");
         let mcs::McsMessage::SendDataIndication(data) = x224.0 else {
@@ -6696,6 +6893,59 @@ mod tests {
             })
             .await
             .expect("handled");
+    }
+
+    async fn shutdown_request(server: &mut RdpServer) -> IoChannelOutcome {
+        let user_data = io_channel_pdu(rdp::headers::ShareDataPdu::ShutdownRequest);
+        server
+            .handle_io_channel_data(SendDataRequest {
+                initiator_id: 1007,
+                channel_id: 1003,
+                user_data: user_data.as_slice().into(),
+            })
+            .await
+            .expect("handled")
+    }
+
+    /// MS-RDPBCGR 3.3.5.4.1. Regression: closing the client's window ended
+    /// the connection at once instead of asking the user.
+    #[tokio::test]
+    async fn a_shutdown_request_is_denied_once_a_user_is_logged_on() {
+        let mut server = RdpServer::builder()
+            .with_addr(([127, 0, 0, 1], 0))
+            .with_no_security()
+            .with_no_input()
+            .with_no_display()
+            .build();
+        assert_eq!(shutdown_request(&mut server).await, IoChannelOutcome::Disconnect);
+
+        server.client_initiated_disconnect = false;
+        server.logged_on = true;
+        assert_eq!(shutdown_request(&mut server).await, IoChannelOutcome::DenyShutdown);
+        assert!(!server.client_initiated_disconnect);
+    }
+
+    /// MS-RDPBCGR 3.3.5.10.1: which notification a logon gets.
+    #[test]
+    fn the_logon_notification_names_the_user_when_the_client_needs_it() {
+        use rdp::session_info::{InfoData, InfoType};
+
+        let preferences = |notify, username: &str, long_credentials| LogonPreferences {
+            notify,
+            username: username.to_owned(),
+            long_credentials,
+        };
+        let plain = logon_notification("ala", &preferences(false, "ala", true));
+        assert_eq!(plain.info_type, InfoType::PlainNotify);
+        let asked = logon_notification("ala", &preferences(true, "ala", true));
+        assert_eq!(asked.info_type, InfoType::LogonLong);
+        let other_name = logon_notification("ala", &preferences(false, "", true));
+        assert!(matches!(&other_name.info_data, InfoData::LogonInfoV2(info) if info.logon_info.user_name == "ala"));
+        let old_client = logon_notification("ala", &preferences(true, "ala", false));
+        assert_eq!(old_client.info_type, InfoType::Logon);
+        for pdu in [plain, asked, other_name, old_client] {
+            encode_share_data_pdu(rdp::headers::ShareDataPdu::SaveSessionInfo(pdu), 1007, 1003).expect("encodes");
+        }
     }
 
     /// MS-RDPBCGR 3.3.5.11.1: after a Refresh Rect PDU "the server MUST send

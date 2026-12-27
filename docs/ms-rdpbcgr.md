@@ -12,10 +12,10 @@ Legenda: **Pokrycie kodu** = ile funkcjonalności wg spec jest w kodzie LinRDP; 
 | X.224 Connection Request/Confirm + negocjacja protokołu | Wybór SSL/HYBRID z oferty klienta (MS-RDPBCGR 2.2.1.1/2.2.1.2) | 100% — `crates/ironrdp-acceptor/src/connection.rs` (accept_begin) | 100% — E2E z FreeRDP + mstsc | ✅ działa |
 | TLS 1.2/1.3 (rustls), self-signed cert z generacją i persist | `linrdp/src/tls.rs` (40 linii) + `crates/ironrdp-tls` | 100% dla trybu HYBRID/TLS | 100% — TLS 1.3 potwierdzony | ✅ działa |
 | MCS: Erect Domain, Attach User, Channel Join | 2.2.1.5–2.2.1.9 | 100% — `crates/ironrdp-acceptor/src/channel_connection.rs` | 100% — każda sesja E2E | ✅ działa |
-| Wirtualne kanały statyczne (rdpdr, rdpsnd, cliprdr, drdynvc) | 2.2.1.3.4 Client Network Data | 100% — `crates/ironrdp-server/src/server.rs` (attach_channels) | 100% — kanały negocjowane z mstsc i FreeRDP | ✅ działa |
+| Wirtualne kanały statyczne (rdpsnd, cliprdr, drdynvc) | 2.2.1.3.4 Client Network Data | 100% — `crates/ironrdp-server/src/server.rs` (attach_channels). **rdpdr nie jest obsługiwany**: dyski, drukarki i karty klienta (MS-RDPEFS) to faza 2 | 100% — kanały negocjowane z mstsc i FreeRDP | ✅ działa / ❌ rdpdr |
 | Dynamic Virtual Channels (DRDYNVC) | MS-RDPBCGR 3.3.5 + MS-RDPEDYNVC | 100% rdzenia — `crates/ironrdp-dvc/src/server.rs`; extra DVC via `with_dynamic_channel_attacher` | 80% — ainput/disp/echo/rdpeai/urbdrc przełączone w E2E | ✅ działa |
-| Deactivation–Reactivation (resize w locie) | 1.3.1.3 / 3.3.5.5 | 90% — `Acceptor::new_deactivation_reactivation` + `request_layout` w `linrdp/src/capture.rs` | 50% — kanał działa, resize Xvfb ograniczony listą trybów | ⚠️ częściowo |
-| Automatyczne ponawianie (auto-reconnect cookie) | 3.3.5.4.3 | 100% — `crates/ironrdp-server/src/server.rs` (set_auto_reconnect_cookie) | 20% — nie testowane świadomie | ⚠️ nieprzetestowane |
+| Deactivation–Reactivation (resize w locie) | 1.3.1.3 / 3.3.5.5 | 100% — `Acceptor::new_deactivation_reactivation`; żądany rozmiar trzyma `ScreenTarget` w `linrdp/src/capture.rs`, więc zmiana z MS-RDPEDISP nie jest już cofana do rozmiaru z logowania | 70% — testy z prawdziwym Xvfb; mstsc do potwierdzenia | ⚠️ do testu użytkownika |
+| Automatyczne ponawianie (auto-reconnect cookie) | 3.3.5.4.3, 5.5 | 100% — `AutoReconnectStore` w ironrdp-server, `linrdp/src/session/reconnect.rs`: cookie jest zapisywane w katalogu stanu, więc zna je także następny worker (wcześniej żyło w pamięci procesu, który ginął razem z połączeniem, i nigdy nie działało) | 60% — testy jednostkowe; mstsc do potwierdzenia | ⚠️ do testu użytkownika |
 
 ## 2. Bezpieczeństwo
 

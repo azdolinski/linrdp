@@ -14,6 +14,10 @@ use ironrdp_pdu::input::{MousePdu, MouseRelPdu, MouseXPdu, scan_code, unicode};
 pub enum KeyboardEvent {
     Pressed { code: u8, extended: bool },
     Released { code: u8, extended: bool },
+    /// A key event with `KBDFLAGS_EXTENDED1` (the 0xE1 prefix). Only the
+    /// Pause key sends it: CTRL with this flag, then NUMLOCK without, for the
+    /// press and again for the release ([MS-RDPBCGR] 2.2.8.1.1.3.1.1.1).
+    Extended1 { code: u8, pressed: bool },
     UnicodePressed(u16),
     UnicodeReleased(u16),
     Synchronize(SynchronizeFlags),
@@ -116,7 +120,12 @@ pub trait RdpServerInputHandler: Send {
 impl From<(u8, fast_path::KeyboardFlags)> for KeyboardEvent {
     fn from((key, flags): (u8, fast_path::KeyboardFlags)) -> Self {
         let extended = flags.contains(fast_path::KeyboardFlags::EXTENDED);
-        if flags.contains(fast_path::KeyboardFlags::RELEASE) {
+        if flags.contains(fast_path::KeyboardFlags::EXTENDED1) {
+            KeyboardEvent::Extended1 {
+                code: key,
+                pressed: !flags.contains(fast_path::KeyboardFlags::RELEASE),
+            }
+        } else if flags.contains(fast_path::KeyboardFlags::RELEASE) {
             KeyboardEvent::Released { code: key, extended }
         } else {
             KeyboardEvent::Pressed { code: key, extended }
@@ -143,7 +152,12 @@ impl From<(u16, scan_code::KeyboardFlags)> for KeyboardEvent {
     fn from((key, flags): (u16, scan_code::KeyboardFlags)) -> Self {
         let extended = flags.contains(scan_code::KeyboardFlags::EXTENDED);
 
-        if flags.contains(scan_code::KeyboardFlags::RELEASE) {
+        if flags.contains(scan_code::KeyboardFlags::EXTENDED_1) {
+            KeyboardEvent::Extended1 {
+                code: key as u8,
+                pressed: !flags.contains(scan_code::KeyboardFlags::RELEASE),
+            }
+        } else if flags.contains(scan_code::KeyboardFlags::RELEASE) {
             KeyboardEvent::Released {
                 code: key as u8,
                 extended,

@@ -10,10 +10,35 @@
 
 use core::net::SocketAddr;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+
+/// The socket a dispatched connection answers through.
+///
+/// It can be exchanged while the connection runs: the process that reads the
+/// shared server socket may go away, and the connection then carries on
+/// through a socket of its own on the same port.
+#[derive(Debug)]
+pub struct AnswerSocket(RwLock<Arc<UdpSocket>>);
+
+impl AnswerSocket {
+    pub fn new(socket: UdpSocket) -> Self {
+        Self(RwLock::new(Arc::new(socket)))
+    }
+
+    /// The socket answers go out through now.
+    pub fn current(&self) -> Arc<UdpSocket> {
+        Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Answer through `socket` from now on. The previous one closes as soon
+    /// as a send already under way on it is done.
+    pub fn replace(&self, socket: Arc<UdpSocket>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = socket;
+    }
+}
 
 /// The datagram path of one RDP-UDP connection.
 #[derive(Debug)]
@@ -24,7 +49,7 @@ pub enum DatagramPort {
     /// answers go out through that socket to `peer`.
     Dispatched {
         incoming: mpsc::Receiver<Vec<u8>>,
-        socket: Arc<UdpSocket>,
+        socket: Arc<AnswerSocket>,
         peer: SocketAddr,
     },
 }
@@ -32,7 +57,7 @@ pub enum DatagramPort {
 impl DatagramPort {
     /// A port fed by a dispatcher: `incoming` carries the datagrams `peer`
     /// sent to the shared `socket`, which answers go out through.
-    pub fn dispatched(incoming: mpsc::Receiver<Vec<u8>>, socket: Arc<UdpSocket>, peer: SocketAddr) -> Self {
+    pub fn dispatched(incoming: mpsc::Receiver<Vec<u8>>, socket: Arc<AnswerSocket>, peer: SocketAddr) -> Self {
         Self::Dispatched { incoming, socket, peer }
     }
 
@@ -60,7 +85,13 @@ impl DatagramPort {
     pub(crate) async fn send(&self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Self::Connected(socket) => socket.send(buf).await,
-            Self::Dispatched { socket, peer, .. } => socket.send_to(buf, *peer).await,
+            Self::Dispatched { socket, peer, .. } => match socket.current().send_to(buf, *peer).await {
+                // A connected replacement reports an ICMP port-unreachable the
+                // shared socket never would. It is one lost datagram either
+                // way; a peer that is really gone runs into the idle timeout.
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => Ok(buf.len()),
+                sent => sent,
+            },
         }
     }
 }

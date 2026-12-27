@@ -243,6 +243,23 @@ pub(crate) fn authorize_for_desktop(username: &str, password: &str) -> anyhow::R
     }
 }
 
+/// [`authorize_for_desktop`] for a client that proved itself with an
+/// auto-reconnect cookie: everything but the password.
+///
+/// A password that was locked says the account is meant to be shut out, so it
+/// refuses here too, although PAM's account check alone does not look at it.
+pub(crate) fn authorize_reconnect(username: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        password_state(username) != PasswordState::Locked,
+        "{username} is not allowed to log in: the password is locked"
+    );
+    match crate::pam::account_valid(username) {
+        Ok(true) => Ok(()),
+        Ok(false) => anyhow::bail!("{username} is not allowed to log in: PAM refused the account"),
+        Err(reason) => anyhow::bail!("cannot check whether {username} may log in ({reason}) — refusing"),
+    }
+}
+
 impl ShadowValidator {
     /// Hand the verified account to the session router.
     fn accepted(&self, username: &str, password: &str) {
